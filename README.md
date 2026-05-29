@@ -12,14 +12,14 @@ Vim plugin for AI Assistant (aico) integration.
 ### 1. Install the aico CLI
 
 The Vim plugin requires the `aico` CLI tool to be installed separately.
-Please refer to the [Install section in README.md](README.md#install) for installation instructions.
+Please refer to the [Install section in the aico repository](https://github.com/micheam/ai-assistant-console#install) for installation instructions.
 
 ### 2. Install the Vim plugin
 
 If you are using `vim-plug`, add the following configuration to your `.vimrc`:
 
 ```vim
-Plug 'micheam/ai-assistant-console'
+Plug 'micheam/vim-aico'
 ```
 
 Then run the following command in Vim:
@@ -98,10 +98,6 @@ nnoremap <Leader>ai :Assistant<Space>
 " Map <Leader>a to open prompt buffer
 nnoremap <Leader>a :Assistant<CR>
 ```
-
-## Documentation
-
-For more details on how to use the AI Assistant Console, please refer to the `doc/ai_assistant_console.txt` file.
 
 ## License
 
