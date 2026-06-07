@@ -247,4 +247,69 @@ export class Select
     enddef
 endclass
 
+# Spinner is a small popup widget that shows an animated progress indicator
+# while a background task (e.g. an external command) is running.
+#
+# Usage:
+#   ```vim
+#   const spinner = Spinner.new('Waiting for aico...')
+#   spinner.Start()
+#   # ... when the task produces output or finishes ...
+#   spinner.Stop()
+#   ```
+#
+# Features:
+#   - Animated spinner rendered in a popup at the top-right of the screen
+#   - Start()/Stop() are idempotent and safe to call from async callbacks
+export class Spinner
+    var _frames: list<string> = ['⠋', '⠙', '⠹', '⠸', '⠼', '⠴', '⠦', '⠧', '⠇', '⠏']
+    var _message: string
+    var _popup_id: number = 0
+    var _timer_id: number = 0
+    var _frame_index: number = 0
+
+    def new(message: string)
+        this._message = message
+    enddef
+
+    # Start creates the popup and begins the animation. Idempotent.
+    def Start()
+        if this._popup_id > 0
+            return
+        endif
+        this._popup_id = popup_create(this._Text(), {
+            line: 2,
+            col: &columns - 4,
+            pos: 'topright',
+            zindex: 300,
+            highlight: 'Pmenu',
+            padding: [0, 1, 0, 1],
+        })
+        this._timer_id = timer_start(100, (_) => this._Tick(), {repeat: -1})
+    enddef
+
+    # Stop halts the animation and closes the popup. Idempotent.
+    def Stop()
+        if this._timer_id > 0
+            timer_stop(this._timer_id)
+            this._timer_id = 0
+        endif
+        if this._popup_id > 0
+            popup_close(this._popup_id)
+            this._popup_id = 0
+        endif
+    enddef
+
+    def _Tick()
+        this._frame_index = (this._frame_index + 1) % len(this._frames)
+        if this._popup_id > 0
+            popup_settext(this._popup_id, this._Text())
+        endif
+    enddef
+
+    def _Text(): string
+        return this._frames[this._frame_index] .. ' ' .. this._message
+    enddef
+endclass
+
 silent! defcompile

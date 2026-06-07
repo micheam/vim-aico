@@ -327,15 +327,29 @@ def ExecuteAssistant(prompt: string, input_text: string): void
     const output_bufnr = bufnr()
     const output_winid = win_getid()
 
-    # Show initial message
-    setline(1, '# Waiting for response...')
-
     # Return to original window
     win_gotoid(original_winid)
     redraw
 
-    var is_first_output = true
-    var trailing_text = '' # Buffer to accumulate the trailing incomplete line 
+    # Show progress while waiting for the external command.
+    const spinner = uiwidget.Spinner.new('Waiting for aico...')
+    spinner.Start()
+
+    # Accumulated response text. The whole buffer is re-rendered from this on
+    # each chunk, so callbacks need no "first vs. subsequent line" special-casing.
+    var accumulated = ''
+
+    # Render reflects the accumulated text into the output buffer.
+    const Render = (): void => {
+        if !bufexists(output_bufnr)
+            return
+        endif
+        setbufline(output_bufnr, 1, split(accumulated, "\n", true))
+        if win_id2win(output_winid) != 0
+            win_execute(output_winid, 'normal! G')
+        endif
+        redraw
+    }
 
     # Start async job
     const job = job_start(cmd, {
@@ -346,30 +360,21 @@ def ExecuteAssistant(prompt: string, input_text: string): void
             if !bufexists(output_bufnr)
                 return
             endif
-            
+            spinner.Stop()
+
             var jsonl: dict<any>
             try
                 jsonl = json_decode(msg)
             catch
                 # Malformed JSON — display raw for diagnostics
-                if is_first_output
-                    setbufline(output_bufnr, 1, '[ERROR] Malformed JSON: ' .. msg)
-                    is_first_output = false
-                else
-                    appendbufline(output_bufnr, '$', '[ERROR] Malformed JSON: ' .. msg)
-                endif
-                redraw
+                accumulated ..= '[ERROR] Malformed JSON: ' .. msg .. "\n"
+                Render()
                 return
             endtry
 
             if !jsonl->has_key('content')
-                if is_first_output
-                    setbufline(output_bufnr, 1, '[ERROR] ' .. msg)
-                    is_first_output = false
-                else
-                    appendbufline(output_bufnr, '$', '[ERROR] ' .. msg)
-                endif
-                redraw
+                accumulated ..= '[ERROR] ' .. msg .. "\n"
+                Render()
                 return
             endif
 
@@ -378,47 +383,21 @@ def ExecuteAssistant(prompt: string, input_text: string): void
                 return
             endif
 
-            const parts = split(content, "\n", true)
-            trailing_text ..= parts[0]
-
-            if is_first_output
-                # Replace the "Waiting for response..." placeholder
-                setbufline(output_bufnr, 1, trailing_text)
-                is_first_output = false
-            else
-                # Update the last line in-place
-                setbufline(output_bufnr, '$', trailing_text)
-            endif
-
-            # Remaining parts each represent a new line
-            if len(parts) > 1
-                for i in range(1, len(parts) - 1)
-                    trailing_text = parts[i]
-                    appendbufline(output_bufnr, '$', trailing_text)
-                endfor
-            endif
-
-            # Scroll to bottom to show new content
-            if win_id2win(output_winid) != 0
-                win_execute(output_winid, 'normal! G')
-            endif
-            redraw
+            accumulated ..= content
+            Render()
         },
         err_cb: (ch, msg) => {
             if !bufexists(output_bufnr)
                 return
             endif
-            if is_first_output
-                setbufline(output_bufnr, 1, '[ERROR] ' .. msg)
-                is_first_output = false
-            else
-                appendbufline(output_bufnr, '$', '[ERROR] ' .. msg)
-            endif
-            redraw
+            spinner.Stop()
+            accumulated ..= '[ERROR] ' .. msg .. "\n"
+            Render()
         },
         exit_cb: (job, status) => {
+            spinner.Stop()
             if bufexists(output_bufnr) && win_id2win(output_winid) != 0
-                if is_first_output
+                if accumulated->empty()
                     # No output received at all
                     setbufline(output_bufnr, 1, '(No response)')
                 endif
