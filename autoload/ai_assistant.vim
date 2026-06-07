@@ -121,7 +121,7 @@ def OpenSplitBuffer(): void
     execute cmd
 enddef
 
-# ShowModelSelector shows a popup menu to select a ai-assistant model.
+# ShowModelSelector shows a popup menu to select an ai-assistant model.
 #
 # TODO: Show Description of the model.
 #       May be mappping to 'K' or something.
@@ -153,7 +153,7 @@ enddef
 
 # ShowPersonaSelector shows a popup menu to select a ai-assistant persona.
 export def ShowPersonaSelector(): void
-    var cmd = [ ChatCommand() ]
+    var cmd = [ChatCommand()]
     if Debug()
         cmd->add('--debug')
     endif
@@ -298,7 +298,7 @@ enddef
 # ExecuteAssistant runs the ai-assistant command and displays results.
 def ExecuteAssistant(prompt: string, input_text: string): void
     # Build command
-    var cmd = [ChatCommand()]
+    var cmd = [ChatCommand(), '--json']
     if Debug()
         cmd->add('--debug')
     endif
@@ -335,6 +335,7 @@ def ExecuteAssistant(prompt: string, input_text: string): void
     redraw
 
     var is_first_output = true
+    var trailing_text = '' # Buffer to accumulate the trailing incomplete line 
 
     # Start async job
     const job = job_start(cmd, {
@@ -345,13 +346,58 @@ def ExecuteAssistant(prompt: string, input_text: string): void
             if !bufexists(output_bufnr)
                 return
             endif
+            
+            var jsonl: dict<any>
+            try
+                jsonl = json_decode(msg)
+            catch
+                # Malformed JSON — display raw for diagnostics
+                if is_first_output
+                    setbufline(output_bufnr, 1, '[ERROR] Malformed JSON: ' .. msg)
+                    is_first_output = false
+                else
+                    appendbufline(output_bufnr, '$', '[ERROR] Malformed JSON: ' .. msg)
+                endif
+                redraw
+                return
+            endtry
+
+            if !jsonl->has_key('content')
+                if is_first_output
+                    setbufline(output_bufnr, 1, '[ERROR] ' .. msg)
+                    is_first_output = false
+                else
+                    appendbufline(output_bufnr, '$', '[ERROR] ' .. msg)
+                endif
+                redraw
+                return
+            endif
+
+            const content = jsonl.content
+            if content->empty()
+                return
+            endif
+
+            const parts = split(content, "\n", true)
+            trailing_text ..= parts[0]
+
             if is_first_output
-                # Replace the "Waiting for response..." message
-                setbufline(output_bufnr, 1, msg)
+                # Replace the "Waiting for response..." placeholder
+                setbufline(output_bufnr, 1, trailing_text)
                 is_first_output = false
             else
-                appendbufline(output_bufnr, '$', msg)
+                # Update the last line in-place
+                setbufline(output_bufnr, '$', trailing_text)
             endif
+
+            # Remaining parts each represent a new line
+            if len(parts) > 1
+                for i in range(1, len(parts) - 1)
+                    trailing_text = parts[i]
+                    appendbufline(output_bufnr, '$', trailing_text)
+                endfor
+            endif
+
             # Scroll to bottom to show new content
             if win_id2win(output_winid) != 0
                 win_execute(output_winid, 'normal! G')
