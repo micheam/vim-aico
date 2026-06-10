@@ -258,12 +258,12 @@ def OpenPromptBuffer(input_text: string, prefill: string = ''): void
     # Add placeholder text
     if !prefill->empty()
         const prefill_lines = split(prefill, "\n", true)
-        setline(1, ['# Enter your prompt here', '# :w to submit, :q to cancel', ''] + prefill_lines + ['', ''])
+        setline(1, ['#| Enter your prompt here', '#| :w to submit, :q to cancel', ''] + prefill_lines + ['', ''])
         cursor(len(prefill_lines) + 5, 1)
         return
     endif
 
-    setline(1, ['# Enter your prompt here', '# :w to submit, :q to cancel', ''])
+    setline(1, ['#| Enter your prompt here', '#| :w to submit, :q to cancel', ''])
     cursor(3, 1)
 enddef
 
@@ -271,7 +271,7 @@ enddef
 export def SubmitPrompt(): void
     # Get prompt from current buffer (skip comment lines)
     const lines = getline(1, '$')
-    const prompt_lines = lines->copy()->filter((_, line) => line !~# '^#')
+    const prompt_lines = lines->copy()->filter((_, line) => line !~# '^#|')
     const prompt = prompt_lines->join("\n")->trim()
 
     if prompt->empty()
