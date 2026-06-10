@@ -16,10 +16,7 @@ const default_persona = ''  # empty string means "not used"
 
 # Option: g:ai_assistant_model
 export def Model(): string
-    if exists('g:ai_assistant_model')
-        return g:ai_assistant_model
-    endif
-    return ''
+    return get(g:, 'ai_assistant_model', '')
 enddef
 
 export def SetModel(model_name: string): void
@@ -42,10 +39,11 @@ enddef
 # Debug mode for ai-assistant plugin.
 # Default: false (no debug output)
 export def Debug(): bool
-    if exists('g:ai_assistant_debug')
-        return g:ai_assistant_debug
-    endif
-    return false
+    # if exists('g:ai_assistant_debug')
+    #     return g:ai_assistant_debug
+    # endif
+    # return false
+    return !!get(g:, 'ai_assistant_debug', false)
 enddef
 
 export def SetChatCommand(command: string): void
@@ -58,10 +56,7 @@ enddef
 # Values: 'above', 'below', 'left', 'right'
 # Default: 'above'
 export def SplitPosition(): string
-    if exists('g:ai_assistant_split_position')
-        return g:ai_assistant_split_position
-    endif
-    return default_split_position
+    return get(g:, ':ai_assistant_split_position', default_split_position)
 enddef
 
 export def SetSplitPosition(position: string): void
@@ -75,10 +70,7 @@ enddef
 # For vertical splits (left/right): number of columns
 # Default: 15
 export def SplitSize(): number
-    if exists('g:ai_assistant_split_size')
-        return g:ai_assistant_split_size
-    endif
-    return default_split_size
+    return get(g:, 'ai_assistant_split_size', default_split_size)
 enddef
 
 export def SetSplitSize(size: number): void
@@ -91,10 +83,7 @@ enddef
 # Empty string means persona is not used.
 # Default: '' (not used)
 export def Persona(): string
-    if exists('g:ai_assistant_persona')
-        return g:ai_assistant_persona
-    endif
-    return default_persona
+    return get(g:, 'ai_assistant_persona', default_persona)
 enddef
 
 export def SetPersona(persona_name: string): void
@@ -133,7 +122,14 @@ export def ShowModelSelector(): void
         cmd->add('--debug')
     endif
     cmd->add("models")->add("--json")
-    const models = json_decode(system(cmd->join(' ')))
+    const output = system(cmd)
+    if v:shell_error != 0
+        echohl ErrorMsg
+        echomsg $'Failed to run {ChatCommand()}: {output}'
+        echohl None
+        return
+    endif
+    const models = json_decode(output)
     if len(models) == 0
         echom "No models available."
         return
