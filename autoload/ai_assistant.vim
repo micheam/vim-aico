@@ -54,9 +54,9 @@ enddef
 #
 # The position of the output buffer split.
 # Values: 'above', 'below', 'left', 'right'
-# Default: 'above'
+# Default: 'below'
 export def SplitPosition(): string
-    return get(g:, ':ai_assistant_split_position', default_split_position)
+    return get(g:, 'ai_assistant_split_position', default_split_position)
 enddef
 
 export def SetSplitPosition(position: string): void
@@ -114,8 +114,8 @@ enddef
 
 # ShowModelSelector shows a popup menu to select an ai-assistant model.
 #
-# TODO: Show Description of the model.
-#       May be mappping to 'K' or something.
+# TODO: Show the description of the model.
+#       Maybe map it to 'K' or something.
 export def ShowModelSelector(): void
     var cmd = [ ChatCommand() ]
     if Debug()
@@ -149,14 +149,21 @@ export def ShowModelSelector(): void
     ui.Render()
 enddef
 
-# ShowPersonaSelector shows a popup menu to select a ai-assistant persona.
+# ShowPersonaSelector shows a popup menu to select an ai-assistant persona.
 export def ShowPersonaSelector(): void
     var cmd = [ChatCommand()]
     if Debug()
         cmd->add('--debug')
     endif
     cmd->add("--json")->add("personas")->add("list")
-    const personas = json_decode(system(cmd->join(' ')))
+    const output = system(cmd)
+    if v:shell_error != 0
+        echohl ErrorMsg
+        echomsg $'Failed to run {ChatCommand()}: {output}'
+        echohl None
+        return
+    endif
+    const personas = json_decode(output)
     if len(personas) == 0
         echom "No personas available."
         return
@@ -190,9 +197,6 @@ export def ShowPersonaSelector(): void
     ui.Render()
 enddef
 
-# Script-local state for prompt buffer
-var pending_input_text: string = ''
-
 # RunAssistant runs the ai-assistant with the given prompt.
 #
 # This function takes the content of the current buffer as input
@@ -203,6 +207,16 @@ var pending_input_text: string = ''
 #   :Assistant 'explain this code'
 #   :Assistant summarize the following
 export def RunAssistant(prompt: string, line1: number, line2: number, range_count: number): void
+    const session_id: string = getbufvar(bufnr(), 'ai_assistant_session_id', '')
+    if !session_id->empty()
+        if prompt->empty()
+            OpenPromptBuffer('', '', session_id)
+            return
+        endif
+        ContinueConversation(prompt, session_id, bufnr(), win_getid())
+        return
+    endif
+
     # バッファ全体をコンテキストとして取得（範囲指定の有無に関わらず）
     const bufcontent = getline(1, '$')
     const input_text = bufcontent->join("\n")
@@ -233,12 +247,38 @@ export def RunAssistant(prompt: string, line1: number, line2: number, range_coun
     ExecuteAssistant(prompt, input_text)
 enddef
 
+# ContinueConversation sends a follow-up prompt to an existing session
+# and streams the response into the conversation buffer.
+def ContinueConversation(prompt: string, session_id: string, output_bufnr: number, output_winid: number): void
+    if !bufexists(output_bufnr)
+        echohl ErrorMsg
+        echomsg 'Conversation buffer no longer exists.'
+        echohl None
+        return
+    endif
+
+    # Echo the user's message into the conversation buffer
+    appendbufline(output_bufnr, '$', ['', '---', '', '> ' .. prompt, ''])
+    const start_lnum = getbufinfo(output_bufnr)[0].linecount + 1
+
+    var cmd = [ChatCommand(), '--json', '--session', session_id]
+    if Debug()
+        cmd->add('--debug')
+    endif
+    cmd->add(prompt)
+
+    StreamIntoBuffer(cmd, '', output_bufnr, output_winid, start_lnum)
+enddef
+
 # OpenPromptBuffer opens a buffer for entering the prompt.
 #
 # The buffer uses buftype=acwrite so :w triggers submission.
-def OpenPromptBuffer(input_text: string, prefill: string = ''): void
-    # Save input text for later use
-    pending_input_text = input_text
+# When session_id is given, the submitted prompt continues that
+# conversation instead of starting a new one.
+def OpenPromptBuffer(input_text: string, prefill: string = '', session_id: string = ''): void
+    # Remember the conversation buffer/window before leaving it
+    const conv_bufnr = bufnr()
+    const conv_winid = win_getid()
 
     # Create prompt buffer
     OpenSplitBuffer()
@@ -248,6 +288,13 @@ def OpenPromptBuffer(input_text: string, prefill: string = ''): void
     setlocal filetype=markdown
     const bufname = 'Assistant(prompt:' .. localtime() .. ')'
     execute 'file ' .. fnameescape(bufname)
+
+    # Keep submission state on the prompt buffer itself so that
+    # multiple prompt buffers can coexist safely.
+    b:pending_input_text = input_text
+    b:pending_session_id = session_id
+    b:pending_conv_bufnr = conv_bufnr
+    b:pending_conv_winid = conv_winid
 
     # Set up autocmd for :w
     const prompt_bufnr = bufnr()
@@ -279,6 +326,12 @@ export def SubmitPrompt(): void
         return
     endif
 
+    # Read submission state before the buffer is wiped
+    const input_text: string = get(b:, 'pending_input_text', '')
+    const session_id: string = get(b:, 'pending_session_id', '')
+    const conv_bufnr: number = get(b:, 'pending_conv_bufnr', -1)
+    const conv_winid: number = get(b:, 'pending_conv_winid', -1)
+
     # Close prompt buffer (defer wipe to allow :wq to complete)
     setlocal nomodified
     const bufnr_to_wipe = bufnr()
@@ -288,9 +341,12 @@ export def SubmitPrompt(): void
         endif
     })
 
-    # Execute with saved input
-    ExecuteAssistant(prompt, pending_input_text)
-    pending_input_text = ''
+    if !session_id->empty()
+        ContinueConversation(prompt, session_id, conv_bufnr, conv_winid)
+        return
+    endif
+
+    ExecuteAssistant(prompt, input_text)
 enddef
 
 # ExecuteAssistant runs the ai-assistant command and displays results.
@@ -329,12 +385,21 @@ def ExecuteAssistant(prompt: string, input_text: string): void
     win_gotoid(original_winid)
     redraw
 
+    StreamIntoBuffer(cmd, input_text, output_bufnr, output_winid, 1)
+enddef
+
+# StreamIntoBuffer starts the ai-assistant job and streams its JSONL
+# output into the given buffer, rendering from start_lnum onward.
+# Lines above start_lnum are left untouched, so a conversation buffer
+# can grow by appending each exchange.
+def StreamIntoBuffer(cmd: list<string>, input_text: string, output_bufnr: number, output_winid: number, start_lnum: number): void
     # Show progress while waiting for the external command.
     const spinner = uiwidget.Spinner.new('Waiting for aico...')
     spinner.Start()
 
-    # Accumulated response text. The whole buffer is re-rendered from this on
-    # each chunk, so callbacks need no "first vs. subsequent line" special-casing.
+    # Accumulated response text. Lines from start_lnum onward are re-rendered
+    # from this on each chunk, so callbacks need no "first vs. subsequent
+    # line" special-casing.
     var accumulated = ''
 
     # Render reflects the accumulated text into the output buffer.
@@ -342,7 +407,11 @@ def ExecuteAssistant(prompt: string, input_text: string): void
         if !bufexists(output_bufnr)
             return
         endif
-        setbufline(output_bufnr, 1, split(accumulated, "\n", true))
+        const last_lnum = getbufinfo(output_bufnr)[0].linecount
+        if last_lnum >= start_lnum
+            silent deletebufline(output_bufnr, start_lnum, last_lnum)
+        endif
+        appendbufline(output_bufnr, start_lnum - 1, split(accumulated, "\n", true))
         if win_id2win(output_winid) != 0
             win_execute(output_winid, 'normal! G')
         endif
@@ -376,6 +445,10 @@ def ExecuteAssistant(prompt: string, input_text: string): void
                 return
             endif
 
+            if jsonl->has_key('session')
+                setbufvar(output_bufnr, 'ai_assistant_session_id', jsonl.session)
+            endif
+
             const content = jsonl.content
             if content->empty()
                 return
@@ -397,16 +470,18 @@ def ExecuteAssistant(prompt: string, input_text: string): void
             if bufexists(output_bufnr) && win_id2win(output_winid) != 0
                 if accumulated->empty()
                     # No output received at all
-                    setbufline(output_bufnr, 1, '(No response)')
+                    appendbufline(output_bufnr, start_lnum - 1, '(No response)')
                 endif
-                win_execute(output_winid, 'cursor(1, 1)')
+                win_execute(output_winid, $'cursor({start_lnum}, 1)')
             endif
         }
     })
 
     # Send input to the job
     const channel = job_getchannel(job)
-    ch_sendraw(channel, input_text)
+    if !input_text->empty()
+        ch_sendraw(channel, input_text)
+    endif
     ch_close_in(channel)
 enddef
 
