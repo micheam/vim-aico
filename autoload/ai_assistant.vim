@@ -1,11 +1,13 @@
 vim9script
 
-import './uiwidget.vim' as uiwidget
-
 if !has('patch-9.1.1119')
-    echoerr "This plugin requires Vim patch 9.1.1119 or higher. Please update your Vim 🙇"
+    echohl ErrorMsg
+    echomsg 'ai-assistant requires Vim patch 9.1.1119 or later.'
+    echohl None
     finish
 endif
+
+import './uiwidget.vim' as uiwidget
 
 const default_chat_command = 'aico'
 const default_split_position = 'below'  # 'above', 'below', 'left', 'right'
