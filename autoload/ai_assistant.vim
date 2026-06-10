@@ -253,7 +253,7 @@ def OpenPromptBuffer(input_text: string, prefill: string = ''): void
 
     # Set up autocmd for :w
     const prompt_bufnr = bufnr()
-    execute 'autocmd BufWriteCmd <buffer=' .. prompt_bufnr .. '> ++once call ai_assistant#SubmitPrompt()'
+    execute 'autocmd BufWriteCmd <buffer=' .. prompt_bufnr .. '> call ai_assistant#SubmitPrompt()'
 
     # Add placeholder text
     if !prefill->empty()
