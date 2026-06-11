@@ -402,17 +402,31 @@ def StreamIntoBuffer(cmd: list<string>, input_text: string, output_bufnr: number
     # line" special-casing.
     var accumulated = ''
 
+    # IsFollowing reports whether the user's cursor is on the last line of
+    # the output buffer, i.e. they are following the streamed output.
+    const IsFollowing = (): bool => {
+        if win_id2win(output_winid) == 0 || winbufnr(output_winid) != output_bufnr
+            return false
+        endif
+        return line('.', output_winid) == line('$', output_winid)
+    }
+
     # Render reflects the accumulated text into the output buffer.
     const Render = (): void => {
         if !bufexists(output_bufnr)
             return
         endif
+
+        # Follow the output only when the cursor is already on the last line.
+        const following = IsFollowing()
+
         const last_lnum = getbufinfo(output_bufnr)[0].linecount
         if last_lnum >= start_lnum
             silent deletebufline(output_bufnr, start_lnum, last_lnum)
         endif
+
         appendbufline(output_bufnr, start_lnum - 1, split(accumulated, "\n", true))
-        if win_id2win(output_winid) != 0
+        if following
             win_execute(output_winid, 'normal! G')
         endif
         redraw
@@ -467,12 +481,16 @@ def StreamIntoBuffer(cmd: list<string>, input_text: string, output_bufnr: number
         },
         exit_cb: (job, status) => {
             spinner.Stop()
-            if bufexists(output_bufnr) && win_id2win(output_winid) != 0
-                if accumulated->empty()
-                    # No output received at all
-                    appendbufline(output_bufnr, start_lnum - 1, '(No response)')
-                endif
-                win_execute(output_winid, $'cursor({start_lnum}, 1)')
+            if !bufexists(output_bufnr)
+                return
+            endif
+            if accumulated->empty()
+                # No output received at all
+                appendbufline(output_bufnr, start_lnum - 1, '(No response)')
+            endif
+            if status != 0
+                appendbufline(output_bufnr, '$',
+                    $'[ERROR] {ChatCommand()} exited with status {status}')
             endif
         }
     })
