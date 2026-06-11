@@ -432,6 +432,11 @@ def StreamIntoBuffer(cmd: list<string>, input_text: string, output_bufnr: number
         redraw
     }
 
+    # Exit status is recorded here and consumed by close_cb, because
+    # exit_cb may fire before the last output callbacks. Only close_cb
+    # is guaranteed to run after all output has been consumed.
+    var exit_status = 0
+
     # Start async job
     const job = job_start(cmd, {
         in_io: 'pipe',
@@ -480,6 +485,9 @@ def StreamIntoBuffer(cmd: list<string>, input_text: string, output_bufnr: number
             Render()
         },
         exit_cb: (job, status) => {
+            exit_status = status
+        },
+        close_cb: (ch) => {
             spinner.Stop()
             if !bufexists(output_bufnr)
                 return
@@ -488,11 +496,11 @@ def StreamIntoBuffer(cmd: list<string>, input_text: string, output_bufnr: number
                 # No output received at all
                 appendbufline(output_bufnr, start_lnum - 1, '(No response)')
             endif
-            if status != 0
+            if exit_status != 0
                 appendbufline(output_bufnr, '$',
-                    $'[ERROR] {ChatCommand()} exited with status {status}')
+                    $'[ERROR] {ChatCommand()} exited with status {exit_status}')
             endif
-        }
+        },
     })
 
     # Send input to the job
