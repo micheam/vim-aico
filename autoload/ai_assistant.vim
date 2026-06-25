@@ -209,11 +209,25 @@ enddef
 export def RunAssistant(prompt: string, line1: number, line2: number, range_count: number): void
     const session_id: string = getbufvar(bufnr(), 'ai_assistant_session_id', '')
     if !session_id->empty()
+        # 返答ビューでの継続: 範囲指定があれば選択行をブロッククォートで引用
+        var quote_text = ''
+        if range_count > 0
+            const selected_lines = getline(line1, line2)
+            const quoted = selected_lines->mapnew((_, l) => l->empty() ? '>' : '> ' .. l)
+            quote_text = quoted->join("\n")
+        endif
+
         if prompt->empty()
-            OpenPromptBuffer('', '', session_id)
+            # 範囲のみ → 引用を pre-fill してプロンプトバッファを開く
+            OpenPromptBuffer('', quote_text, session_id)
             return
         endif
-        ContinueConversation(prompt, session_id, bufnr(), win_getid())
+
+        # 範囲 + プロンプト → 引用 + プロンプトで即継続
+        const full_prompt = quote_text->empty()
+            ? prompt
+            : quote_text .. "\n\n" .. prompt
+        ContinueConversation(full_prompt, session_id, bufnr(), win_getid())
         return
     endif
 
