@@ -37,6 +37,7 @@ Then run the following command in Vim:
 | `:Assistant [prompt]` | Generate text using the current buffer as input |
 | `:AssistantModel` | Select an AI model interactively |
 | `:AssistantPersona` | Select a persona interactively |
+| `:AssistantSession` | Resume a saved session interactively |
 
 ## Usage
 
@@ -67,6 +68,16 @@ Opens an interactive popup to select the AI model to use.
 ```
 
 Opens an interactive popup to select a persona. You can also select "(None - not used)" to disable persona.
+
+### Resuming a Saved Session
+
+```vim
+:AssistantSession
+```
+
+Opens an interactive popup listing your saved sessions (most recently updated
+first). Selecting one opens a new buffer with the conversation history
+rendered, ready to continue with `:Assistant [prompt]`.
 
 ## Configuration
 

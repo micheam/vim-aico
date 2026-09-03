@@ -197,6 +197,135 @@ export def ShowPersonaSelector(): void
     ui.Render()
 enddef
 
+# ShowSessionSelector shows a popup menu to pick a saved session and
+# resumes it in a new conversation buffer.
+export def ShowSessionSelector(): void
+    var cmd = [ChatCommand()]
+    if Debug()
+        cmd->add('--debug')
+    endif
+    cmd->add('--json')->add('session')->add('list')
+    const output = system(cmd)
+    if v:shell_error != 0
+        echohl ErrorMsg
+        echomsg $'Failed to run {ChatCommand()}: {output}'
+        echohl None
+        return
+    endif
+    const sessions = json_decode(output)
+    if len(sessions) == 0
+        echom "No sessions found."
+        return
+    endif
+
+    const labels = sessions->mapnew((_, s) => {
+        const updated = s['updated_at']
+        const date = updated[5 : 9] .. ' ' .. updated[11 : 15]
+        var preview = s['preview']
+        if strchars(preview) > 40
+            preview = preview[: 40] .. '…'
+        endif
+        return $"{date}  [{s['message_count']}]  {preview}"
+    })
+    const ui = uiwidget.Select.new(labels, (selected: number) => {
+        # Called from inside the popup's key filter, before the popup is
+        # closed. Defer to a timer so OpenSessionBuffer() (which opens a
+        # split and runs another external command) does not run under
+        # the popup's textlock.
+        const session_id = sessions[selected]['id']
+        timer_start(0, (_) => OpenSessionBuffer(session_id))
+        return true
+    })
+    ui.SetSelectedIndex(0)
+    ui.Render()
+enddef
+
+# OpenSessionBuffer fetches the given session's history via `aico session
+# show` and renders it into a new conversation buffer, then sets
+# b:ai_assistant_session_id so the buffer can be continued with :Assistant.
+def OpenSessionBuffer(session_id: string): void
+    var cmd = [ChatCommand()]
+    if Debug()
+        cmd->add('--debug')
+    endif
+    cmd->add('--json')->add('session')->add('show')->add(session_id)
+    const output = system(cmd)
+    if v:shell_error != 0
+        echohl ErrorMsg
+        echomsg $'Failed to run {ChatCommand()}: {output}'
+        echohl None
+        return
+    endif
+    const session = json_decode(output)
+    const messages: list<dict<any>> = session['messages']
+
+    # Build the buffer name from the first user message's first non-source
+    # text content, matching ExecuteAssistant()'s naming.
+    var title = ''
+    for message in messages
+        if message['author'] != 'user'
+            continue
+        endif
+        for content in message['contents']
+            const text = get(content, 'text', '')
+            if text->empty() || text =~# '^<source>'
+                continue
+            endif
+            title = get(split(text, "\n"), 0, '')
+            break
+        endfor
+        if !title->empty()
+            break
+        endif
+    endfor
+
+    OpenSplitBuffer()
+    setlocal buftype=nofile
+    setlocal bufhidden=hide
+    setlocal noswapfile
+    setlocal filetype=markdown
+    const bufname = 'Assistant(' .. localtime() .. '): ' .. title[: 30]
+    execute 'file ' .. fnameescape(bufname)
+
+    b:ai_assistant_session_id = session_id
+
+    var lines: list<string> = []
+    var first_user_message = true
+    for message in messages
+        var body_lines: list<string> = []
+        for content in message['contents']
+            const text = get(content, 'text', '')
+            if text->empty()
+                continue
+            endif
+            if message['author'] == 'user' && text =~# '^<source>'
+                continue
+            endif
+            if !body_lines->empty()
+                body_lines->add('')
+            endif
+            body_lines->extend(split(text, "\n", true))
+        endfor
+        if body_lines->empty()
+            continue
+        endif
+
+        if message['author'] == 'user'
+            if !first_user_message
+                lines->extend(['', '---', ''])
+            endif
+            first_user_message = false
+            lines->extend(body_lines->mapnew((_, l) => l->empty() ? '>' : '> ' .. l))
+            lines->add('')
+        else
+            lines->extend(body_lines)
+        endif
+    endfor
+
+    setline(1, lines)
+    normal! G
+enddef
+
 # RunAssistant runs the ai-assistant with the given prompt.
 #
 # This function takes the content of the current buffer as input
