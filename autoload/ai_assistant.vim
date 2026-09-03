@@ -386,7 +386,7 @@ def ExecuteAssistant(prompt: string, input_text: string): void
     # Create a new scratch buffer for output
     OpenSplitBuffer()
     setlocal buftype=nofile
-    setlocal bufhidden=wipe
+    setlocal bufhidden=hide
     setlocal noswapfile
     setlocal filetype=markdown
     const bufname = 'Assistant(' .. localtime() .. '): ' .. prompt[: 30]
