@@ -1,8 +1,8 @@
 vim9script
 
-if !has('patch-9.1.1119')
+if !has('patch-9.1.1232')
     echohl ErrorMsg
-    echomsg 'ai-assistant requires Vim patch 9.1.1119 or later.'
+    echomsg 'vim-aico requires Vim patch 9.1.1232 or later.'
     echohl None
     finish
 endif
@@ -200,19 +200,11 @@ enddef
 # ShowSessionSelector shows a popup menu to pick a saved session and
 # resumes it in a new conversation buffer.
 export def ShowSessionSelector(): void
-    var cmd = [ChatCommand()]
-    if Debug()
-        cmd->add('--debug')
-    endif
-    cmd->add('--json')->add('session')->add('list')
-    const output = system(cmd)
-    if v:shell_error != 0
-        echohl ErrorMsg
-        echomsg $'Failed to run {ChatCommand()}: {output}'
-        echohl None
+    const [sessions, err] = QueryJson(['session', 'list'])
+    if !err->empty()
+        ReportError(err)
         return
     endif
-    const sessions = json_decode(output)
     if len(sessions) == 0
         echom "No sessions found."
         return
@@ -394,21 +386,14 @@ enddef
 # and streams the response into the conversation buffer.
 def ContinueConversation(prompt: string, session_id: string, output_bufnr: number, output_winid: number): void
     if !bufexists(output_bufnr)
-        echohl ErrorMsg
-        echomsg 'Conversation buffer no longer exists.'
-        echohl None
-        return
+        ReportError('Conversation buffer no longer exists.')
     endif
 
     # Echo the user's message into the conversation buffer
     appendbufline(output_bufnr, '$', ['', '---', '', '> ' .. prompt, ''])
     const start_lnum = getbufinfo(output_bufnr)[0].linecount + 1
 
-    var cmd = [ChatCommand(), '--json', '--session', session_id]
-    if Debug()
-        cmd->add('--debug')
-    endif
-    cmd->add(prompt)
+    const cmd = BuildCommand(['--session', session_id, prompt])
 
     StreamIntoBuffer(cmd, '', output_bufnr, output_winid, start_lnum)
 enddef
@@ -495,19 +480,15 @@ enddef
 # ExecuteAssistant runs the ai-assistant command and displays results.
 def ExecuteAssistant(prompt: string, input_text: string): void
     # Build command
-    var cmd = [ChatCommand(), '--json']
-    if Debug()
-        cmd->add('--debug')
+    var args: list<string> = []
+    if !Model()->empty()
+        args->extend(['--model', Model()])
     endif
-    if !(Model()->empty())
-        cmd->add('--model')->add(Model())
+    if !Persona()->empty()
+        args->extend(['--persona', Persona()])
     endif
-    # Add persona if specified
-    const persona = Persona()
-    if !persona->empty()
-        cmd->add('--persona')->add(persona)
-    endif
-    cmd->add(prompt)
+    args->add(prompt)
+    const cmd = BuildCommand(args)
 
     # Save current window to return to it later
     const original_winid = win_getid()
@@ -652,6 +633,42 @@ def StreamIntoBuffer(cmd: list<string>, input_text: string, output_bufnr: number
         ch_sendraw(channel, input_text)
     endif
     ch_close_in(channel)
+enddef
+
+# =============================================================================
+# Utility
+# =============================================================================
+
+# ReportError shows an error message in the command line.
+def ReportError(msg: string): void
+    echohl ErrorMsg
+    echomsg msg
+    echohl None
+enddef
+
+# BuildCommand returns the aico command line for the given args.
+# prepending the global flags, --json and --debug if enabled.
+def BuildCommand(args: list<string>): list<string>
+    var cmd = [ChatCommand(), '--json']
+    if Debug()
+        cmd->add('--debug')
+    endif
+    return cmd->extend(args)
+enddef
+
+# QueryJson runs aico **synchronously** with the given arguments and returns
+# a (data, error) tuple. On success, error is an empty string. On failure,
+# data is null and error holds a message suitable for showing to the user.
+def QueryJson(args: list<string>): tuple<any, string>
+    const output = system(BuildCommand(args))
+    if v:shell_error != 0
+        return (null, $'Failed to run {ChatCommand()}: {output}')
+    endif
+    try
+        return (json_decode(output), '')
+    catch
+        return (null, $'Invalid JSON from {ChatCommand()}: {v:exception}')
+    endtry
 enddef
 
 defcompile
