@@ -4,8 +4,8 @@ Vim plugin for AI Assistant (aico) integration.
 
 ## Requirements
 
-- Vim 9.1.1119 or higher
-- `aico` CLI tool installed and available in PATH
+- Vim 9.1.1232 or higher
+- `aico` CLI tool installed and available in PATH, built from a version that supports `--tool propose_edit` (client-side tool proposals)
 
 ## Installation
 
@@ -38,6 +38,7 @@ Then run the following command in Vim:
 | `:AssistantModel` | Select an AI model interactively |
 | `:AssistantPersona` | Select a persona interactively |
 | `:AssistantSession` | Resume a saved session interactively |
+| `:AssistantApply [N]` | Apply a proposed edit from the response buffer to its source buffer |
 
 ## Usage
 
@@ -79,6 +80,32 @@ Opens an interactive popup listing your saved sessions (most recently updated
 first). Selecting one opens a new buffer with the conversation history
 rendered, ready to continue with `:Assistant [prompt]`.
 
+### Applying Proposed Edits
+
+When `aico` calls its `propose_edit` tool, the response buffer shows each proposal as a heading followed by a diff-style block, e.g.:
+
+````
+#### Proposal 1 [pending]: rename x to y
+```diff
+-x = 1
++y = 1
+```
+````
+
+A proposal is **never applied automatically**. Review it, then apply the one(s) you want:
+
+```vim
+" Opens a popup listing all proposals in the current buffer
+:AssistantApply
+
+" Applies proposal 2 directly, without the popup
+:AssistantApply 2
+```
+
+Applying a proposal replaces its `old_string` with `new_string` in the source buffer — the buffer whose content was sent as input for that turn, or (after `:AssistantSession`) the buffer that was active when you ran the command. The exact text is matched byte-for-byte; if it no longer occurs exactly once in the source buffer (it was already applied, or the buffer changed since), applying fails with an error and nothing is changed. A proposal already marked `[applied]` cannot be applied again.
+
+Enable or disable which tools are requested with `g:ai_assistant_tools` (see Configuration below); it only takes effect on a new conversation, not when continuing an existing session.
+
 ## Configuration
 
 ```vim
@@ -96,6 +123,10 @@ let g:ai_assistant_split_size = 20
 
 " Set the persona to use (default: '' - not used)
 let g:ai_assistant_persona = 'default'
+
+" Client-side tools to request on a new conversation (default: ['propose_edit'])
+" Set to [] to disable proposed edits entirely.
+let g:ai_assistant_tools = ['propose_edit']
 ```
 
 ### Key Mappings

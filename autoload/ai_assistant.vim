@@ -90,6 +90,17 @@ export def SetPersona(persona_name: string): void
     g:ai_assistant_persona = persona_name
 enddef
 
+# Option: g:ai_assistant_tools
+#
+# Client-side tools passed as --tool on a new conversation (not on
+# continuation turns). Set to an empty list to disable.
+# Default: ['propose_edit']
+const default_tools = ['propose_edit']
+
+export def Tools(): list<string>
+    return get(g:, 'ai_assistant_tools', default_tools)
+enddef
+
 # OpenSplitBuffer opens a new buffer with configured position and size.
 def OpenSplitBuffer(): void
     const pos = SplitPosition()
@@ -200,6 +211,11 @@ enddef
 # ShowSessionSelector shows a popup menu to pick a saved session and
 # resumes it in a new conversation buffer.
 export def ShowSessionSelector(): void
+    # Remember the buffer active when :AssistantSession was invoked: if the
+    # restored history contains a proposed edit, this is where
+    # :AssistantApply will apply it.
+    const source_bufnr = bufnr()
+
     const [sessions, err] = QueryJson(['session', 'list'])
     if !err->empty()
         ReportError(err)
@@ -225,7 +241,7 @@ export def ShowSessionSelector(): void
         # split and runs another external command) does not run under
         # the popup's textlock.
         const session_id = sessions[selected]['id']
-        timer_start(0, (_) => OpenSessionBuffer(session_id))
+        timer_start(0, (_) => OpenSessionBuffer(session_id, source_bufnr))
         return true
     })
     ui.SetSelectedIndex(0)
@@ -235,7 +251,9 @@ enddef
 # OpenSessionBuffer fetches the given session's history via `aico session
 # show` and renders it into a new conversation buffer, then sets
 # b:ai_assistant_session_id so the buffer can be continued with :Assistant.
-def OpenSessionBuffer(session_id: string): void
+# source_bufnr is the buffer :AssistantApply will apply a restored proposal
+# to (the buffer that was active when :AssistantSession was invoked).
+def OpenSessionBuffer(session_id: string, source_bufnr: number): void
     var cmd = [ChatCommand()]
     if Debug()
         cmd->add('--debug')
@@ -280,12 +298,33 @@ def OpenSessionBuffer(session_id: string): void
     execute 'file ' .. fnameescape(bufname)
 
     b:ai_assistant_session_id = session_id
+    b:ai_assistant_source_bufnr = source_bufnr
+    var proposals: list<dict<any>> = []
 
     var lines: list<string> = []
     var first_user_message = true
     for message in messages
         var body_lines: list<string> = []
         for content in message['contents']
+            if has_key(content, 'tool_use')
+                const tu = content['tool_use']
+                if tu['name'] ==# 'propose_edit'
+                    var p = NewProposal(len(proposals) + 1, tu['id'], 'pending',
+                        get(tu['input'], 'description', ''),
+                        get(tu['input'], 'old_string', ''),
+                        get(tu['input'], 'new_string', ''))
+                    proposals->add(p)
+                    if !body_lines->empty()
+                        body_lines->add('')
+                    endif
+                    body_lines->extend(ProposalLines(p))
+                endif
+                continue
+            endif
+            if has_key(content, 'tool_result') || has_key(content, 'thinking') || has_key(content, 'redacted_thinking')
+                # Not shown in the restored conversation view.
+                continue
+            endif
             const text = get(content, 'text', '')
             if text->empty()
                 continue
@@ -314,8 +353,49 @@ def OpenSessionBuffer(session_id: string): void
         endif
     endfor
 
+    b:ai_assistant_proposals = proposals
     setline(1, lines)
     normal! G
+enddef
+
+# NewProposal builds a proposal dict from a propose_edit tool_use call.
+# Built field-by-field rather than as a {...} literal: a multi-line dict
+# literal nested inside a lambda that is itself a value in another dict
+# literal (as in StreamIntoBuffer's job_start options) confuses Vim9's
+# dict-vs-block parsing (E723).
+def NewProposal(index: number, id: string, status: string, description: string, old_string: string, new_string: string): dict<any>
+    var p: dict<any> = {}
+    p.index = index
+    p.id = id
+    p.status = status
+    p.description = description
+    p.old_string = old_string
+    p.new_string = new_string
+    return p
+enddef
+
+# ProposalHeading returns the markdown heading line for a proposal dict, as
+# produced/consumed by StreamIntoBuffer's tool_use handling, ApplyProposal
+# and OpenSessionBuffer.
+def ProposalHeading(p: dict<any>): string
+    return $'#### Proposal {p.index} [{p.status}]: {p.description}'
+enddef
+
+# ProposalLines renders a proposal dict as a heading followed by a diff
+# fenced code block (- lines for old_string, + lines for new_string).
+def ProposalLines(p: dict<any>): list<string>
+    const old_string: string = get(p, 'old_string', '')
+    const new_string: string = get(p, 'new_string', '')
+    const fence = (old_string =~# '```' || new_string =~# '```') ? '````' : '```'
+    var lines = [ProposalHeading(p), fence .. 'diff']
+    if !old_string->empty()
+        lines->extend(split(old_string, "\n", true)->mapnew((_, l) => '-' .. l))
+    endif
+    if !new_string->empty()
+        lines->extend(split(new_string, "\n", true)->mapnew((_, l) => '+' .. l))
+    endif
+    lines->add(fence)
+    return lines
 enddef
 
 # RunAssistant runs the ai-assistant with the given prompt.
@@ -370,7 +450,7 @@ export def RunAssistant(prompt: string, line1: number, line2: number, range_coun
 
         # 範囲 + プロンプト → コードブロック + プロンプトで即実行
         const full_prompt = code_block_text .. "\n\n" .. prompt
-        ExecuteAssistant(full_prompt, input_text)
+        ExecuteAssistant(full_prompt, input_text, bufnr())
         return
     endif
 
@@ -379,7 +459,7 @@ export def RunAssistant(prompt: string, line1: number, line2: number, range_coun
         return
     endif
 
-    ExecuteAssistant(prompt, input_text)
+    ExecuteAssistant(prompt, input_text, bufnr())
 enddef
 
 # ContinueConversation sends a follow-up prompt to an existing session
@@ -474,11 +554,13 @@ export def SubmitPrompt(): void
         return
     endif
 
-    ExecuteAssistant(prompt, input_text)
+    ExecuteAssistant(prompt, input_text, conv_bufnr)
 enddef
 
 # ExecuteAssistant runs the ai-assistant command and displays results.
-def ExecuteAssistant(prompt: string, input_text: string): void
+# source_bufnr is the buffer whose content was sent as input (the buffer
+# :AssistantApply will apply a proposed edit to).
+def ExecuteAssistant(prompt: string, input_text: string, source_bufnr: number): void
     # Build command
     var args: list<string> = []
     if !Model()->empty()
@@ -487,6 +569,9 @@ def ExecuteAssistant(prompt: string, input_text: string): void
     if !Persona()->empty()
         args->extend(['--persona', Persona()])
     endif
+    for tool_name in Tools()
+        args->extend(['--tool', tool_name])
+    endfor
     args->add(prompt)
     const cmd = BuildCommand(args)
 
@@ -504,6 +589,8 @@ def ExecuteAssistant(prompt: string, input_text: string): void
 
     const output_bufnr = bufnr()
     const output_winid = win_getid()
+    b:ai_assistant_source_bufnr = source_bufnr
+    b:ai_assistant_proposals = []
 
     # Return to original window
     win_gotoid(original_winid)
@@ -592,6 +679,27 @@ def StreamIntoBuffer(cmd: list<string>, input_text: string, output_bufnr: number
                 setbufvar(output_bufnr, 'ai_assistant_session_id', jsonl.session)
             endif
 
+            if jsonl->has_key('tool_use')
+                const tu = jsonl.tool_use
+                var proposals: list<dict<any>> = getbufvar(output_bufnr, 'ai_assistant_proposals', [])
+                if tu.name ==# 'propose_edit'
+                    var p = NewProposal(len(proposals) + 1, tu.id, 'pending',
+                        get(tu.input, 'description', ''),
+                        get(tu.input, 'old_string', ''),
+                        get(tu.input, 'new_string', ''))
+                    proposals->add(p)
+                    setbufvar(output_bufnr, 'ai_assistant_proposals', proposals)
+                    if !accumulated->empty() && accumulated[-1] != "\n"
+                        accumulated ..= "\n"
+                    endif
+                    accumulated ..= "\n" .. ProposalLines(p)->join("\n") .. "\n"
+                else
+                    accumulated ..= $"\n[tool_use {tu.name}] (unsupported)\n"
+                endif
+                Render()
+                return
+            endif
+
             const content = jsonl.content
             if content->empty()
                 return
@@ -633,6 +741,157 @@ def StreamIntoBuffer(cmd: list<string>, input_text: string, output_bufnr: number
         ch_sendraw(channel, input_text)
     endif
     ch_close_in(channel)
+enddef
+
+# =============================================================================
+# Applying proposed edits
+# =============================================================================
+
+# ApplyProposal applies a proposed edit from the current (response) buffer
+# to its source buffer. With no argument, it opens a popup to choose which
+# proposal to apply; with a number N, it applies proposal N directly.
+# A proposal is never applied without this being called explicitly.
+export def ApplyProposal(arg: string): void
+    const resp_bufnr = bufnr()
+    const proposals: list<dict<any>> = getbufvar(resp_bufnr, 'ai_assistant_proposals', [])
+    if proposals->empty()
+        ReportError('No proposals in this buffer.')
+        return
+    endif
+
+    if !arg->empty()
+        const n = str2nr(arg)
+        if n < 1 || n > len(proposals)
+            ReportError($'Proposal number out of range (1-{len(proposals)}).')
+            return
+        endif
+        DoApplyProposal(resp_bufnr, n - 1)
+        return
+    endif
+
+    const labels = proposals->mapnew((_, p) => $'{p.index}. [{p.status}] {p.description}')
+    const ui = uiwidget.Select.new(labels, (selected: number): bool => {
+        # Called from inside the popup's key filter (textlock); defer the
+        # actual buffer edit to a timer, as ShowSessionSelector does.
+        timer_start(0, (_) => DoApplyProposal(resp_bufnr, selected))
+        return true
+    })
+    const first_pending = indexof(proposals, (_, p) => p.status ==# 'pending')
+    ui.SetSelectedIndex(first_pending == -1 ? 0 : first_pending)
+    ui.Render()
+enddef
+
+# DoApplyProposal applies proposals[idx] to its source buffer and marks it
+# applied. Errors (source buffer gone, old_string not found or ambiguous,
+# already applied) are reported and leave the proposal's status unchanged.
+def DoApplyProposal(resp_bufnr: number, idx: number): void
+    if !bufexists(resp_bufnr)
+        ReportError('Response buffer no longer exists.')
+        return
+    endif
+    var proposals: list<dict<any>> = getbufvar(resp_bufnr, 'ai_assistant_proposals', [])
+    if idx < 0 || idx >= len(proposals)
+        return
+    endif
+    var p = proposals[idx]
+    if p.status ==# 'applied'
+        ReportError($'Proposal {p.index} is already applied.')
+        return
+    endif
+
+    const src: number = getbufvar(resp_bufnr, 'ai_assistant_source_bufnr', -1)
+    if src < 0 || !bufexists(src)
+        ReportError('Source buffer no longer exists.')
+        return
+    endif
+    if !bufloaded(src)
+        bufload(src)
+    endif
+    if !getbufvar(src, '&modifiable', 1)
+        ReportError('Source buffer is not modifiable.')
+        return
+    endif
+
+    const err = ReplaceOnce(src, p.old_string, p.new_string)
+    if !err->empty()
+        ReportError($'Proposal {p.index}: {err}')
+        return
+    endif
+
+    const old_heading = ProposalHeading(p)
+    p.status = 'applied'
+    proposals[idx] = p
+    setbufvar(resp_bufnr, 'ai_assistant_proposals', proposals)
+    UpdateProposalHeading(resp_bufnr, old_heading, ProposalHeading(p))
+    redraw
+    echom $'Applied proposal {p.index} to {bufname(src)}'
+enddef
+
+# UpdateProposalHeading replaces the first line in bufnr that matches
+# old_heading exactly with new_heading. Used to reflect a proposal's status
+# change (pending -> applied) in the already-rendered response buffer.
+def UpdateProposalHeading(bufnr: number, old_heading: string, new_heading: string): void
+    const lines = getbufline(bufnr, 1, '$')
+    for i in range(len(lines))
+        if lines[i] ==# old_heading
+            setbufline(bufnr, i + 1, new_heading)
+            return
+        endif
+    endfor
+enddef
+
+# ReplaceOnce replaces the single exact occurrence of old_string with
+# new_string in bufnr's content, addressed as one big string (lines joined
+# by "\n") so old_string may span multiple or partial lines. Returns '' on
+# success, or a human-readable error otherwise. Byte-offset functions
+# (stridx/strpart/strridx) are used throughout instead of string slicing,
+# which would misbehave at offset 0.
+def ReplaceOnce(bufnr: number, old_string: string, new_string: string): string
+    const lines = getbufline(bufnr, 1, '$')
+    const text = lines->join("\n")
+
+    var old = old_string
+    var new = new_string
+    var n = old->empty() ? 0 : count(text, old)
+    if n == 0 && old =~# "\n$"
+        # <source> is sent to the model with a terminating newline, but
+        # join("\n") never ends the buffer's text with one; retry without
+        # it so an edit touching the last line can still match.
+        old = old[: -2]
+        new = new =~# "\n$" ? new[: -2] : new
+        n = old->empty() ? 0 : count(text, old)
+    endif
+    if n == 0
+        return 'old_string not found in the source buffer (it may have changed).'
+    endif
+    if n > 1
+        return $'old_string matches {n} places; refusing an ambiguous edit.'
+    endif
+
+    const pos = stridx(text, old)
+    const before = strpart(text, 0, pos)
+    const start_lnum = count(before, "\n") + 1
+    const start_col = pos - (strridx(before, "\n") + 1)
+
+    const end_pos = pos + len(old)
+    const upto_end = strpart(text, 0, end_pos)
+    const end_lnum = count(upto_end, "\n") + 1
+    const end_col = end_pos - (strridx(upto_end, "\n") + 1)
+
+    const prefix = strpart(lines[start_lnum - 1], 0, start_col)
+    const suffix = strpart(lines[end_lnum - 1], end_col)
+    const replaced = split(prefix .. new .. suffix, "\n", true)
+
+    # Overwrite the first line before deleting/appending the rest, so the
+    # buffer is never briefly empty.
+    setbufline(bufnr, start_lnum, replaced[0])
+    if end_lnum > start_lnum
+        deletebufline(bufnr, start_lnum + 1, end_lnum)
+    endif
+    if len(replaced) > 1
+        appendbufline(bufnr, start_lnum, replaced[1 :])
+    endif
+    return ''
 enddef
 
 # =============================================================================
