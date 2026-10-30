@@ -5,7 +5,7 @@ Vim plugin for AI Assistant (aico) integration.
 ## Requirements
 
 - Vim 9.1.1232 or higher
-- `aico` CLI tool installed and available in PATH, built from a version that supports `--tool propose_edit` (client-side tool proposals)
+- `aico` CLI tool installed and available in PATH, built from a version that supports `--tool propose_edit` (client-side tool proposals) and, for inline completion, `aico serve`
 
 ## Installation
 
@@ -39,6 +39,9 @@ Then run the following command in Vim:
 | `:AssistantPersona` | Select a persona interactively |
 | `:AssistantSession` | Resume a saved session interactively |
 | `:AssistantApply [N]` | Apply a proposed edit from the response buffer to its source buffer |
+| `:AssistantCompleteEnable` / `Disable` / `Toggle` | Turn inline code completion (ghost text) on or off |
+| `:AssistantCompleteProfile` | Select a completion profile interactively |
+| `:AssistantCompleteStatus` | Show the completion daemon connection state |
 
 ## Usage
 
@@ -106,6 +109,101 @@ Applying a proposal replaces its `old_string` with `new_string` in the source bu
 
 Enable or disable which tools are requested with `g:ai_assistant_tools` (see Configuration below); it only takes effect on a new conversation, not when continuing an existing session.
 
+## Inline Code Completion
+
+vim-aico can show inline completions (ghost text) from a local model served
+by [llama.cpp](https://github.com/ggml-org/llama.cpp)'s `llama-server`. The
+plugin talks to `aico serve`, a daemon that `aico` provides and that the plugin
+starts on demand; one daemon is shared by every Vim you run.
+
+### Setup
+
+1. Start `llama-server` with a FIM-capable model, e.g.
+   `llama-server --fim-qwen-7b-default`.
+2. Add a completion profile to the aico config (`aico config path`):
+
+   ```toml
+   [complete.profiles.local]
+   endpoint = "http://127.0.0.1:8012/infill"
+   model = "qwen2.5-coder-7b"
+   ```
+
+   Run `aico complete profiles` to check it.
+3. Enable completion in your `.vimrc`:
+
+   ```vim
+   let g:ai_assistant_complete_enable = 1
+   ```
+
+While you type in insert mode, the plugin requests a completion after a short
+pause and shows it as ghost text after the cursor. The current buffer around
+the cursor and every other listed, loaded buffer are sent as context (with
+Vim's default `nohidden`, a buffer stays loaded only while a window shows it;
+set `hidden` to keep buffers you have left as context).
+
+### Keys
+
+No keys are mapped by default, and the mappings below are only examples
+(pick keys that do not clash with your setup). The functions are meant for
+insert-mode mappings; `ai_assistant_complete#Visible()` lets a mapping fall back to its
+normal key when nothing is shown:
+
+```vim
+" Accept the whole suggestion with <Tab>, or insert a tab when there is none
+inoremap <expr> <Tab> ai_assistant_complete#Visible() ? "\<Cmd>call ai_assistant_complete#Accept()\<CR>" : "\<Tab>"
+" Accept only the first line / the first word
+inoremap <C-L> <Cmd>call ai_assistant_complete#AcceptLine()<CR>
+inoremap <C-Right> <Cmd>call ai_assistant_complete#AcceptWord()<CR>
+" Cycle through the candidates of the last request
+inoremap <M-]> <Cmd>call ai_assistant_complete#Next()<CR>
+inoremap <M-[> <Cmd>call ai_assistant_complete#Prev()<CR>
+" Ask again for a fresh set of candidates (re-roll), or trigger manually
+inoremap <M-\> <Cmd>call ai_assistant_complete#Trigger()<CR>
+" Hide the suggestion
+inoremap <C-E> <Cmd>call ai_assistant_complete#Dismiss()<CR>
+```
+
+Each request can return several candidates when the profile sets
+`candidates` (default 1); `Next`/`Prev` move between them without another
+round trip, while `Trigger` asks the model again with the same context.
+
+A profile is bound when the plugin connects to the daemon. After editing the
+config, reconnect with `:AssistantCompleteProfile` (or restart Vim); the
+daemon itself re-reads the config on every connection.
+
+### Completion Options
+
+```vim
+" Turn inline completion on (default: 0)
+let g:ai_assistant_complete_enable = 1
+
+" Completion profile; empty uses the config's default_profile (default: '')
+let g:ai_assistant_complete_profile = 'local'
+
+" Request automatically while typing (default: 1). With 0, use Trigger().
+let g:ai_assistant_complete_auto = 1
+
+" Pause after the last cursor movement before requesting, in ms (default: 100)
+let g:ai_assistant_complete_debounce_ms = 100
+
+" Do not auto-request when more than this many characters follow the cursor (default: 8)
+let g:ai_assistant_complete_max_line_suffix = 8
+
+" Only complete in these filetypes; empty means all (default: [])
+let g:ai_assistant_complete_filetypes = ['go', 'python']
+
+" Show "[i/n] prompt+predict ms" at the end of the line (default: 1)
+let g:ai_assistant_complete_show_info = 1
+
+" Socket path; empty asks `aico serve path` (default: '')
+let g:ai_assistant_complete_socket = ''
+```
+
+The last completion is kept in `g:ai_assistant_complete_last` (its `timings`,
+how many candidates were `returned`, and the distinct `candidates` texts) for
+use in a status line; `:AssistantCompleteStatus` summarizes it. Highlight groups: `AicoCompleteHint` (ghost text,
+linked to `Comment`) and `AicoCompleteInfo` (linked to `NonText`).
+
 ## Configuration
 
 ```vim
@@ -139,6 +237,17 @@ nnoremap <Leader>ai :Assistant<Space>
 
 " Map <Leader>a to open prompt buffer
 nnoremap <Leader>a :Assistant<CR>
+```
+
+## Testing
+
+`test/complete_test.sh` checks inline completion end to end without a model:
+it runs a fake `/infill` server with [babashka](https://babashka.org), starts a
+real `aico serve`, and drives Vim headlessly. It needs `vim`, `bb`, and an
+`aico` binary with `aico serve`:
+
+```sh
+AICO_BIN=/path/to/aico test/complete_test.sh
 ```
 
 ## License

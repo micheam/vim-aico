@@ -1,0 +1,597 @@
+vim9script
+
+# Inline code completion (ghost text) backed by `aico serve`.
+#
+# The daemon listens on a Unix socket and speaks JSON-RPC 2.0 with LSP-style
+# framing, which Vim's channel "lsp" mode encodes and decodes for us. This
+# script owns everything on the Vim side: connecting to (or spawning) the
+# daemon, collecting context from the current and other open buffers,
+# rendering candidates as virtual text, and accepting them.
+#
+# Nothing here runs unless g:ai_assistant_complete_enable is true.
+
+if !has('patch-9.1.1232')
+    finish
+endif
+
+import './ai_assistant.vim' as aico
+import './uiwidget.vim' as uiwidget
+
+# -----------------------------------------------------------------------------
+# Options
+# -----------------------------------------------------------------------------
+
+const protocol_version = 1
+const client_version = '0.1.0'
+
+# Option: g:ai_assistant_complete_enable
+# Whether inline completion is active at all. Default: false. Nothing is
+# spawned or connected until a completion is first requested.
+export def Enabled(): bool
+    return !!get(g:, 'ai_assistant_complete_enable', false)
+enddef
+
+export def SetEnabled(on: bool): void
+    g:ai_assistant_complete_enable = on
+    if !on
+        Dismiss()
+    endif
+enddef
+
+# Option: g:ai_assistant_complete_profile
+# The [complete.profiles.<name>] profile to use. Empty selects the daemon's
+# default profile.
+export def Profile(): string
+    return get(g:, 'ai_assistant_complete_profile', '')
+enddef
+
+export def SetProfile(name: string): void
+    g:ai_assistant_complete_profile = name
+    # The profile is bound per connection, so reconnect on next use.
+    Disconnect()
+enddef
+
+# Option: g:ai_assistant_complete_socket
+# Socket path to connect to. Empty asks `aico serve path`.
+def SocketOption(): string
+    return get(g:, 'ai_assistant_complete_socket', '')
+enddef
+
+# Option: g:ai_assistant_complete_auto
+# Request a completion automatically while typing. Default: true.
+def AutoTrigger(): bool
+    return !!get(g:, 'ai_assistant_complete_auto', true)
+enddef
+
+# Option: g:ai_assistant_complete_debounce_ms
+# Delay between the last cursor movement and the request. Default: 100.
+def DebounceMs(): number
+    return get(g:, 'ai_assistant_complete_debounce_ms', 100)
+enddef
+
+# Option: g:ai_assistant_complete_max_line_suffix
+# Do not auto-trigger when more than this many characters follow the cursor
+# on the current line. Default: 8.
+def MaxLineSuffix(): number
+    return get(g:, 'ai_assistant_complete_max_line_suffix', 8)
+enddef
+
+# Option: g:ai_assistant_complete_filetypes
+# Filetypes to complete in. An empty list means every filetype. Default: [].
+def Filetypes(): list<string>
+    return get(g:, 'ai_assistant_complete_filetypes', [])
+enddef
+
+# Option: g:ai_assistant_complete_show_info
+# Show "[i/n] prompt+predict ms" at the end of the line with the ghost text.
+# Default: true.
+def ShowInfo(): bool
+    return !!get(g:, 'ai_assistant_complete_show_info', true)
+enddef
+
+# -----------------------------------------------------------------------------
+# State
+# -----------------------------------------------------------------------------
+
+const prop_hint = 'ai_assistant_complete_hint'
+const prop_info = 'ai_assistant_complete_info'
+
+var channel: channel
+var state = 'disconnected'   # 'disconnected' | 'connecting' | 'ready'
+var profile_info: dict<any> = {}
+var socket_path = ''
+var spawn_count = 0
+var connect_attempts = 0
+var connect_timer = 0
+var reinit_after_shutdown = false
+
+var debounce_timer = 0
+var pending_id = -1          # id of the in-flight complete request
+var want_request = false     # a trigger arrived while connecting
+var suppress_next_move = false
+
+# The visible suggestion, or empty.
+var current: dict<any> = {}
+
+# The last successful completion: its timings, how many candidates the
+# daemon returned, and the distinct texts kept for cycling.
+g:ai_assistant_complete_last = {}
+
+# -----------------------------------------------------------------------------
+# Connection
+# -----------------------------------------------------------------------------
+
+def Bin(): string
+    return aico.ChatCommand()
+enddef
+
+def SocketPath(): string
+    if !SocketOption()->empty()
+        return SocketOption()
+    endif
+    if socket_path->empty()
+        const out = system([Bin(), 'serve', 'path'])
+        if v:shell_error != 0
+            Report($'Failed to run {Bin()} serve path: {out}')
+            return ''
+        endif
+        socket_path = trim(out)
+    endif
+    return socket_path
+enddef
+
+export def Status(): string
+    const sock = SocketPath()
+    var s = $'state: {state}'
+    if state == 'ready'
+        s ..= $' profile: {profile_info.name} model: {profile_info.model} endpoint: {profile_info.endpoint}'
+    endif
+    const last = g:ai_assistant_complete_last
+    if !last->empty()
+        s ..= $' last: {last.returned} returned, {len(last.candidates)} distinct, {printf("%.0f", last.timings.prompt_ms)}+{printf("%.0f", last.timings.predicted_ms)}ms'
+    endif
+    return s .. $' socket: {sock}'
+enddef
+
+# Connect opens the socket, spawning the daemon when nothing listens, and
+# sends initialize. It is asynchronous; state becomes 'ready' on success.
+def Connect(): void
+    if state != 'disconnected'
+        return
+    endif
+    const sock = SocketPath()
+    if sock->empty()
+        return
+    endif
+    state = 'connecting'
+    connect_attempts = 0
+    TryOpen(sock)
+enddef
+
+def TryOpen(sock: string): void
+    connect_attempts += 1
+    var ch: channel
+    silent! ch = ch_open($'unix:{sock}', {
+        mode: 'lsp',
+        callback: OnNotification,
+        close_cb: OnClose,
+    })
+    if ch_status(ch) == 'open'
+        channel = ch
+        SendInitialize()
+        return
+    endif
+    # Spawn on the first try and again every second while waiting: a spawn
+    # that ran while an old daemon was still shutting down exits at once
+    # on its lock, so one spawn is not always enough.
+    if connect_attempts % 10 == 1
+        Spawn(sock)
+    endif
+    if connect_attempts >= 30
+        state = 'disconnected'
+        Report($'aico serve did not come up on {sock}')
+        return
+    endif
+    connect_timer = timer_start(100, (_) => TryOpen(sock))
+enddef
+
+# Spawn starts the daemon detached from this Vim: it must outlive us, and
+# it must not share our stdio. If another daemon already holds the socket
+# the new process exits quietly.
+def Spawn(sock: string): void
+    spawn_count += 1
+    var cmd = [Bin(), 'serve']
+    if !SocketOption()->empty()
+        cmd->extend(['--socket', sock])
+    endif
+    if aico.Debug()
+        cmd->add('--debug')
+    endif
+    job_start(cmd, {stoponexit: '', in_io: 'null', out_io: 'null', err_io: 'null'})
+enddef
+
+def SendInitialize(): void
+    const req = {
+        method: 'initialize',
+        params: {
+            protocol_version: protocol_version,
+            client: {name: 'vim-aico', version: client_version},
+            profile: Profile(),
+        },
+    }
+    ch_sendexpr(channel, req, {callback: OnInitialize})
+enddef
+
+def OnInitialize(ch: channel, msg: dict<any>): void
+    if has_key(msg, 'error')
+        const err = msg.error
+        if err.code == 1001 && !reinit_after_shutdown
+            # Old daemon: ask it to quit, then come back with a fresh one.
+            reinit_after_shutdown = true
+            ch_sendexpr(ch, {method: 'shutdown'}, {callback: (_, _) => {
+                state = 'disconnected'
+                Connect()
+            }})
+            return
+        endif
+        state = 'disconnected'
+        Report($'aico serve initialize failed: {err.message} ({err.code})')
+        return
+    endif
+    reinit_after_shutdown = false
+    profile_info = msg.result.profile
+    state = 'ready'
+    if want_request
+        want_request = false
+        if CanComplete()
+            Request()
+        endif
+    endif
+enddef
+
+def OnNotification(ch: channel, msg: any): void
+    # The daemon sends no notifications in protocol version 1.
+enddef
+
+def OnClose(ch: channel): void
+    state = 'disconnected'
+    pending_id = -1
+    Hide()
+enddef
+
+export def Disconnect(): void
+    if connect_timer != 0
+        timer_stop(connect_timer)
+        connect_timer = 0
+    endif
+    if state != 'disconnected'
+        silent! ch_close(channel)
+    endif
+    state = 'disconnected'
+    pending_id = -1
+    Hide()
+enddef
+
+# -----------------------------------------------------------------------------
+# Triggering
+# -----------------------------------------------------------------------------
+
+def Report(msg: string): void
+    echohl WarningMsg
+    echomsg msg
+    echohl None
+enddef
+
+def CanComplete(): bool
+    if !Enabled() || mode() !=# 'i' || &buftype != '' || pumvisible()
+        return false
+    endif
+    const fts = Filetypes()
+    return fts->empty() || fts->index(&filetype) >= 0
+enddef
+
+# OnCursorMovedI schedules an automatic request after the debounce delay.
+export def OnCursorMovedI(): void
+    if suppress_next_move
+        suppress_next_move = false
+        return
+    endif
+    Hide()
+    CancelPending()
+    if !AutoTrigger() || !CanComplete()
+        return
+    endif
+    if strchars(strpart(getline('.'), col('.') - 1)) > MaxLineSuffix()
+        return
+    endif
+    if debounce_timer != 0
+        timer_stop(debounce_timer)
+    endif
+    debounce_timer = timer_start(DebounceMs(), (_) => {
+        debounce_timer = 0
+        Request()
+    })
+enddef
+
+# Trigger requests a completion now (manual trigger or re-roll).
+export def Trigger(): void
+    Hide()
+    CancelPending()
+    if !CanComplete()
+        return
+    endif
+    Request()
+enddef
+
+def CancelPending(): void
+    if debounce_timer != 0
+        timer_stop(debounce_timer)
+        debounce_timer = 0
+    endif
+    if pending_id >= 0 && state == 'ready'
+        ch_sendexpr(channel, {method: '$/cancelRequest', params: {id: pending_id}})
+    endif
+    pending_id = -1
+enddef
+
+# Context collects the request params for the cursor position.
+def Context(): dict<any>
+    const lnum = line('.')
+    const col = col('.')
+    const line = getline('.')
+    const prefix_lines = get(profile_info, 'prefix_lines', 256)
+    const suffix_lines = get(profile_info, 'suffix_lines', 64)
+
+    var before = getline(max([1, lnum - prefix_lines]), lnum - 1)
+    before->add(strpart(line, 0, col - 1))
+    var after = [strpart(line, col - 1)]
+    after->extend(getline(lnum + 1, min([line('$'), lnum + suffix_lines])))
+
+    return {
+        prefix: before->join("\n"),
+        suffix: after->join("\n"),
+        indent: strlen(matchstr(line, '^\s*')),
+        extra: ExtraBuffers(),
+    }
+enddef
+
+# ExtraBuffers returns every other listed, loaded, named file buffer, whole,
+# in buffer-number order so the order is stable between requests.
+def ExtraBuffers(): list<dict<string>>
+    const cur = bufnr()
+    var extra: list<dict<string>> = []
+    for info in getbufinfo({buflisted: 1, bufloaded: 1})
+        if info.bufnr == cur || info.name->empty() || getbufvar(info.bufnr, '&buftype') != ''
+            continue
+        endif
+        extra->add({
+            file: fnamemodify(info.name, ':.'),
+            text: getbufline(info.bufnr, 1, '$')->join("\n"),
+        })
+    endfor
+    return extra
+enddef
+
+def Request(): void
+    if state != 'ready'
+        want_request = true
+        Connect()
+        return
+    endif
+    const ctx = Context()
+    const at = {bufnr: bufnr(), lnum: line('.'), col: col('.'), changedtick: b:changedtick}
+    const sent = ch_sendexpr(channel, {method: 'complete', params: ctx},
+        {callback: (ch, msg) => OnComplete(msg, at)})
+    pending_id = get(sent, 'id', -1)
+enddef
+
+def OnComplete(msg: dict<any>, at: dict<any>): void
+    if get(msg, 'id', -2) != pending_id
+        return   # superseded or cancelled
+    endif
+    pending_id = -1
+    if has_key(msg, 'error')
+        if msg.error.code != -32800
+            Report($'aico complete: {msg.error.message}')
+        endif
+        return
+    endif
+    # Only show if the cursor is still where the request was made.
+    if mode() !=# 'i' || bufnr() != at.bufnr || line('.') != at.lnum || col('.') != at.col || b:changedtick != at.changedtick
+        return
+    endif
+    const res = msg.result
+    var candidates: list<string> = []
+    for c in res.candidates
+        if !c.text->empty() && candidates->index(c.text) < 0
+            candidates->add(c.text)
+        endif
+    endfor
+    g:ai_assistant_complete_last = {timings: res.timings, returned: len(res.candidates), candidates: candidates}
+    if candidates->empty()
+        return
+    endif
+    current = {bufnr: at.bufnr, lnum: at.lnum, col: at.col, candidates: candidates, index: 0, timings: res.timings}
+    Show()
+enddef
+
+# -----------------------------------------------------------------------------
+# Ghost text
+# -----------------------------------------------------------------------------
+
+def EnsurePropTypes(): void
+    if prop_type_get(prop_hint)->empty()
+        hi default link AicoCompleteHint Comment
+        prop_type_add(prop_hint, {highlight: 'AicoCompleteHint'})
+    endif
+    if prop_type_get(prop_info)->empty()
+        hi default link AicoCompleteInfo NonText
+        prop_type_add(prop_info, {highlight: 'AicoCompleteInfo'})
+    endif
+enddef
+
+export def Visible(): bool
+    return !current->empty()
+enddef
+
+def Show(): void
+    EnsurePropTypes()
+    ClearProps(current.bufnr)
+    if current->empty()
+        return
+    endif
+    # Virtual text does not expand tabs, so draw them as spaces; the text
+    # inserted on accept keeps the real tabs.
+    const lines = split(current.candidates[current.index], "\n", true)
+        ->map((_, l) => substitute(l, "\t", repeat(' ', &tabstop), 'g'))
+    if !lines[0]->empty()
+        prop_add(current.lnum, current.col, {type: prop_hint, text: lines[0], bufnr: current.bufnr})
+    endif
+    for l in lines[1 :]
+        prop_add(current.lnum, 0, {type: prop_hint, text: l, text_align: 'below', bufnr: current.bufnr})
+    endfor
+    if ShowInfo()
+        const t = current.timings
+        const info = printf('[%d/%d] %.0f+%.0fms', current.index + 1, len(current.candidates),
+            get(t, 'prompt_ms', 0.0), get(t, 'predicted_ms', 0.0))
+        prop_add(current.lnum, 0, {type: prop_info, text: info, text_align: 'right', bufnr: current.bufnr})
+    endif
+enddef
+
+# ClearProps removes the ghost text from buffer b without forgetting the
+# candidates, so Show can redraw.
+def ClearProps(b: number): void
+    if bufexists(b)
+        prop_remove({type: prop_hint, bufnr: b, all: true})
+        prop_remove({type: prop_info, bufnr: b, all: true})
+    endif
+enddef
+
+# Hide removes the ghost text and forgets the candidates.
+def Hide(): void
+    if current->empty()
+        return
+    endif
+    const b = current.bufnr
+    current = {}
+    ClearProps(b)
+enddef
+
+# Dismiss hides the suggestion and cancels any request in flight.
+export def Dismiss(): void
+    CancelPending()
+    Hide()
+enddef
+
+# -----------------------------------------------------------------------------
+# Candidates: cycling and accepting
+# -----------------------------------------------------------------------------
+
+export def Next(): void
+    Cycle(1)
+enddef
+
+export def Prev(): void
+    Cycle(-1)
+enddef
+
+def Cycle(step: number): void
+    if current->empty()
+        return
+    endif
+    const n = len(current.candidates)
+    current.index = (current.index + step + n) % n
+    Show()
+enddef
+
+# Accept inserts the whole current candidate.
+export def Accept(): void
+    if current->empty()
+        return
+    endif
+    Insert(current.candidates[current.index])
+enddef
+
+# AcceptLine inserts only the first line of the current candidate.
+export def AcceptLine(): void
+    if current->empty()
+        return
+    endif
+    Insert(split(current.candidates[current.index], "\n", true)[0])
+enddef
+
+# AcceptWord inserts the first word of the current candidate.
+export def AcceptWord(): void
+    if current->empty()
+        return
+    endif
+    const first = split(current.candidates[current.index], "\n", true)[0]
+    const word = matchstr(first, '^\s*\S\+')
+    Insert(word->empty() ? first : word)
+enddef
+
+def Insert(text: string): void
+    if current->empty() || bufnr() != current.bufnr || line('.') != current.lnum || col('.') != current.col
+        Hide()
+        return
+    endif
+    Hide()
+    if text->empty()
+        return
+    endif
+    const lines = split(text, "\n", true)
+    const lnum = line('.')
+    const col = col('.')
+    const line = getline('.')
+    const before = strpart(line, 0, col - 1)
+    const after = strpart(line, col - 1)
+    if len(lines) == 1
+        setline(lnum, before .. lines[0] .. after)
+        cursor(lnum, col + strlen(lines[0]))
+    else
+        setline(lnum, before .. lines[0])
+        append(lnum, lines[1 :])
+        const last = lnum + len(lines) - 1
+        setline(last, lines[-1] .. after)
+        cursor(last, strlen(lines[-1]) + 1)
+    endif
+    suppress_next_move = true
+enddef
+
+# -----------------------------------------------------------------------------
+# Profile selection
+# -----------------------------------------------------------------------------
+
+export def ShowProfileSelector(): void
+    var cmd = [Bin(), '--json']
+    if aico.Debug()
+        cmd->add('--debug')
+    endif
+    cmd->extend(['complete', 'profiles'])
+    const output = system(cmd)
+    if v:shell_error != 0
+        Report($'Failed to run {Bin()}: {output}')
+        return
+    endif
+    const profiles = json_decode(output)
+    if len(profiles) == 0
+        echom 'No completion profiles configured. See [complete.profiles] in the aico config.'
+        return
+    endif
+    const labels = profiles->mapnew((_, p) => {
+        var s = p.name
+        if !p.model->empty()
+            s ..= $' ({p.model})'
+        endif
+        return s .. $'  {p.endpoint}' .. (p.default ? '  *' : '')
+    })
+    const ui = uiwidget.Select.new(labels, (selected: number) => {
+        SetProfile(profiles[selected].name)
+        echom $'Selected completion profile: {profiles[selected].name}'
+        return true
+    })
+    const cur = Profile()
+    var idx = indexof(profiles, (_, p) => cur->empty() ? p.default : p.name == cur)
+    ui.SetSelectedIndex(idx < 0 ? 0 : idx)
+    ui.Render()
+enddef

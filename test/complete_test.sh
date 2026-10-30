@@ -1,0 +1,85 @@
+#!/usr/bin/env bash
+# Headless end-to-end check of inline completion: a fake /infill server
+# (babashka), a real `aico serve` daemon, and Vim driven with feedkeys.
+#
+# Requires: vim (9.1.1232+), bb, and an aico binary built with `aico serve`
+# (AICO_BIN, default: aico in PATH). Run from anywhere:
+#
+#   AICO_BIN=../ai-assistant-console/dist/aico test/complete_test.sh
+set -euo pipefail
+
+here=$(cd "$(dirname "$0")" && pwd)
+plugin_root=$(dirname "$here")
+aico=${AICO_BIN:-aico}
+port=${FAKE_PORT:-18012}
+
+work=$(mktemp -d /tmp/vim-aico-test.XXXX)
+cleanup() {
+    vim -Nu NONE -i NONE -es -c "silent! let ch = ch_open('unix:$work/s.sock', {'mode':'lsp'})" \
+        -c "silent! call ch_evalexpr(ch, {'method':'shutdown'}, {'timeout':2000})" -c 'qa!' || true
+    [ -n "${fake_pid:-}" ] && kill "$fake_pid" 2>/dev/null || true
+    rm -rf "$work"
+}
+trap cleanup EXIT
+
+fail() { echo "FAIL: $*" >&2; exit 1; }
+expect() { # expect FILE PATTERN DESCRIPTION
+    grep -qF -- "$2" "$1" || { echo "--- $1"; cat "$1"; fail "$3"; }
+}
+
+bb "$here/fake_infill.clj" "$port" "$work/requests.log" &
+fake_pid=$!
+for _ in $(seq 1 50); do
+    curl -s -o /dev/null -X POST "http://127.0.0.1:$port/infill" -d '{}' && break
+    sleep 0.1
+done
+
+cat > "$work/config.toml" <<TOML
+[complete]
+default_profile = "one"
+[complete.profiles.one]
+endpoint = "http://127.0.0.1:$port/infill"
+model = "fake"
+[complete.profiles.two]
+endpoint = "http://127.0.0.1:$port/infill"
+candidates = 2
+TOML
+export AI_ASSISTANT_CONFIG_PATH=$work/config.toml
+printf 'package util\n\nfunc Helper() {}\n' > "$work/util.go"
+printf 'func f() {\n\treturn \n}\n' > "$work/main.go"
+
+# run_vim PROFILE OUTFILE: open util.go then main.go (hidden keeps util.go
+# loaded as extra context), enter insert at the end of line 2, request a
+# completion, record the ghost text, cycle once, accept, record the buffer.
+run_vim() {
+    vim -Nu NONE -i NONE -es --cmd "set rtp^=$plugin_root hidden" -c 'runtime plugin/ai_assistant.vim' \
+        -c "let g:ai_assistant_bin='$aico' | let g:ai_assistant_complete_enable=1 | let g:ai_assistant_complete_socket='$work/s.sock' | let g:ai_assistant_complete_debounce_ms=10 | let g:ai_assistant_complete_profile='$1'" \
+        -c "edit $work/util.go" -c "edit $work/main.go" -c '2' \
+        -c "call feedkeys(\"A\\<Cmd>call ai_assistant_complete#Trigger()\\<CR>\\<Cmd>sleep 1500m\\<CR>\\<Cmd>call writefile(['visible: ' . ai_assistant_complete#Visible(), 'props: ' . json_encode(prop_list(2))], '$2', 'a')\\<CR>\\<Cmd>call ai_assistant_complete#Next()\\<CR>\\<Cmd>call writefile(['after next: ' . json_encode(prop_list(2))], '$2', 'a')\\<CR>\\<Cmd>call ai_assistant_complete#Accept()\\<CR>\\<Cmd>call writefile(['lines: ' . json_encode(getline(1, '\$')), 'cursor: ' . json_encode(getcurpos()[1:2]), 'props after accept: ' . json_encode(prop_list(2))], '$2', 'a')\\<CR>\\<Esc>\", 'x')" \
+        -c 'qa!' >/dev/null 2>&1 || true
+}
+
+run_vim one "$work/one.txt"
+expect "$work/one.txt" 'visible: v:true' 'one candidate: ghost text shown'
+expect "$work/one.txt" '"text":"a + b"' 'one candidate: hint text'
+expect "$work/one.txt" '"text":"[1/1] 12+30ms"' 'one candidate: info text with timings'
+expect "$work/one.txt" 'lines: ["func f() {","\treturn a + b","}"]' 'one candidate: accepted into the buffer'
+expect "$work/one.txt" 'cursor: [2,14]' 'one candidate: cursor after the inserted text'
+expect "$work/one.txt" 'props after accept: []' 'one candidate: ghost removed after accept'
+
+run_vim two "$work/two.txt"
+expect "$work/two.txt" '"text":"[1/2] 12+30ms"' 'two candidates: info shows 1/2'
+expect "$work/two.txt" 'after next: [{"col":9,"type_bufnr":0,"end":1,"type":"ai_assistant_complete_hint","text":"a - b"' 'two candidates: Next shows the second'
+expect "$work/two.txt" '"text":"        // second line","start":1,"text_align":"below"' 'two candidates: second line rendered below with the tab expanded'
+expect "$work/two.txt" 'lines: ["func f() {","\treturn a - b","\t// second line","}"]' 'two candidates: multi-line accept'
+expect "$work/two.txt" 'cursor: [3,16]' 'two candidates: cursor at end of last inserted line'
+
+expect "$work/requests.log" '"n_cmpl":1' 'request: n_cmpl 1 sent'
+expect "$work/requests.log" '"n_cmpl":2' 'request: n_cmpl 2 sent'
+expect "$work/requests.log" '"input_extra":[{"filename":"' 'request: other buffer sent as input_extra'
+expect "$work/requests.log" 'func Helper() {}' 'request: other buffer content'
+expect "$work/requests.log" '"prompt":"\treturn "' 'request: current line before cursor as prompt'
+expect "$work/requests.log" '"input_prefix":"func f() {\n"' 'request: lines above as input_prefix'
+expect "$work/requests.log" '"input_suffix":"\n}"' 'request: rest as input_suffix'
+
+echo "PASS: inline completion end-to-end"
