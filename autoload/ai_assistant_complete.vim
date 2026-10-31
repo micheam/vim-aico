@@ -366,9 +366,20 @@ def CursorLine(info: dict<any>): number
     return wins->empty() ? info.lnum : line('.', wins[0])
 enddef
 
-# ExtraBuffers returns context from other listed, loaded, named file buffers:
-# the extra_buffers most recently used ones, extra_lines lines each around
-# the buffer's cursor line, in buffer-number order so the order is stable between requests
+# IsContext reports whether a loaded buffer can be sent as context: a listed
+# file buffer, or a scratch buffer while a window shows it, such as documentation
+# opened beside the code. Closing that window takes it out of the context.
+def IsContext(b: dict<any>): bool
+    const buftype = getbufvar(b.bufnr, '&buftype')
+    if buftype == ''
+        return !!b.listed
+    endif
+    return buftype == 'nofile' && !b.windows->empty()
+enddef
+
+# ExtraBuffers returns context from other loaded, named buffers that pass
+# IsContext: the extra_buffers most recently used ones, extra_lines lines each
+# around the buffer's cursor line, in buffer-number order so the order is stable between requests
 # (and so the server's prompt cache keeps matching while the other buffers are not edited).
 def ExtraBuffers(): list<dict<string>>
     const max_buffers = get(profile_info, 'extra_buffers', 8)
@@ -377,8 +388,8 @@ def ExtraBuffers(): list<dict<string>>
         return []
     endif
     const cur = bufnr()
-    var infos = getbufinfo({buflisted: 1, bufloaded: 1})
-        ->filter((_, b) => b.bufnr != cur && !b.name->empty() && getbufvar(b.bufnr, '&buftype') == '')
+    var infos = getbufinfo({bufloaded: 1})
+        ->filter((_, b) => b.bufnr != cur && !b.name->empty() && IsContext(b))
     if len(infos) > max_buffers
         infos->sort((a, b) => b.lastused - a.lastused)
         infos = infos[: max_buffers - 1]

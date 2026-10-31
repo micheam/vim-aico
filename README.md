@@ -137,12 +137,14 @@ starts on demand; one daemon is shared by every Vim you run.
 
 While you type in insert mode, the plugin requests a completion after a short
 pause and shows it as ghost text after the cursor. The current buffer around
-the cursor and other listed, loaded buffers are sent as context: the profile's
-`extra_buffers` most recently used ones (default 8), `extra_lines` lines each
-(default 128) around that buffer's cursor, or where it was when you left the
-buffer if no window shows it. With Vim's default `nohidden`, a buffer stays
-loaded only while a window shows it; set `hidden` to keep buffers you have left
-as context.
+the cursor and other loaded buffers are sent as context: listed file buffers,
+and `buftype=nofile` scratch buffers (documentation in a preview window,
+`:Capture` output, `:Assistant` answers) while a window shows them. The
+profile's `extra_buffers` most recently used ones (default 8) are sent,
+`extra_lines` lines each (default 128) around that buffer's cursor, or where it
+was when you left the buffer if no window shows it. With Vim's default
+`nohidden`, a buffer stays loaded only while a window shows it; set `hidden` to
+keep file buffers you have left as context.
 
 ### Keys
 
