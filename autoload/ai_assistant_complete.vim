@@ -355,18 +355,44 @@ def Context(): dict<any>
     }
 enddef
 
-# ExtraBuffers returns every other listed, loaded, named file buffer, whole,
-# in buffer-number order so the order is stable between requests.
+# CursorLine returns the line to center a buffer's excerpt on, given its
+# getbufinfo() entry. A buffer shown in a window uses that window's live
+# cursor: lnum is only a saved position, which does not follow a cursor moving
+# in a window and is 0 if the buffer was never left there. A hidden buffer has
+# no live cursor, so lnum is all there is, and it may lag behind the last
+# position when a closed window held a newer one.
+def CursorLine(info: dict<any>): number
+    const wins = win_findbuf(info.bufnr)
+    return wins->empty() ? info.lnum : line('.', wins[0])
+enddef
+
+# ExtraBuffers returns context from other listed, loaded, named file buffers:
+# the extra_buffers most recently used ones, extra_lines lines each around
+# the buffer's cursor line, in buffer-number order so the order is stable between requests
+# (and so the server's prompt cache keeps matching while the other buffers are not edited).
 def ExtraBuffers(): list<dict<string>>
+    const max_buffers = get(profile_info, 'extra_buffers', 8)
+    const max_lines = get(profile_info, 'extra_lines', 128)
+    if max_buffers <= 0 || max_lines <= 0
+        return []
+    endif
     const cur = bufnr()
+    var infos = getbufinfo({buflisted: 1, bufloaded: 1})
+        ->filter((_, b) => b.bufnr != cur && !b.name->empty() && getbufvar(b.bufnr, '&buftype') == '')
+    if len(infos) > max_buffers
+        infos->sort((a, b) => b.lastused - a.lastused)
+        infos = infos[: max_buffers - 1]
+        infos->sort((a, b) => a.bufnr - b.bufnr)
+    endif
     var extra: list<dict<string>> = []
-    for info in getbufinfo({buflisted: 1, bufloaded: 1})
-        if info.bufnr == cur || info.name->empty() || getbufvar(info.bufnr, '&buftype') != ''
-            continue
-        endif
+    for info in infos
+        const last = getbufinfo(info.bufnr)[0].linecount
+        const center = max([1, min([CursorLine(info), last])])
+        const first = max([1, center - max_lines / 2])
+        const final = min([last, first + max_lines - 1])
         extra->add({
             file: fnamemodify(info.name, ':.'),
-            text: getbufline(info.bufnr, 1, '$')->join("\n"),
+            text: getbufline(info.bufnr, first, final)->join("\n"),
         })
     endfor
     return extra

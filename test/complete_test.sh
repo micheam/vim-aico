@@ -43,19 +43,26 @@ model = "fake"
 [complete.profiles.two]
 endpoint = "http://127.0.0.1:$port/infill"
 candidates = 2
+extra_lines = 1
+[complete.profiles.three]
+endpoint = "http://127.0.0.1:$port/infill"
+candidates = 3
+extra_lines = 1
 TOML
 export AI_ASSISTANT_CONFIG_PATH=$work/config.toml
 printf 'package util\n\nfunc Helper() {}\n' > "$work/util.go"
 printf 'func f() {\n\treturn \n}\n' > "$work/main.go"
 
-# run_vim PROFILE OUTFILE: open util.go then main.go (hidden keeps util.go
-# loaded as extra context), enter insert at the end of line 2, request a
+# run_vim PROFILE OUTFILE [OPEN]: open util.go, then main.go with OPEN (default
+# edit, where hidden keeps util.go loaded as extra context; vsplit keeps util.go
+# shown in another window), enter insert at the end of line 2, request a
 # completion, record the ghost text, cycle once, accept, record the buffer.
 run_vim() {
+    local open=${3:-edit}
     vim -Nu NONE -i NONE -es --cmd "set rtp^=$plugin_root hidden" -c 'runtime plugin/ai_assistant.vim' \
         -c "let g:ai_assistant_bin='$aico' | let g:ai_assistant_complete_enable=1 | let g:ai_assistant_complete_socket='$work/s.sock' | let g:ai_assistant_complete_debounce_ms=10 | let g:ai_assistant_complete_profile='$1'" \
-        -c "edit $work/util.go" -c "edit $work/main.go" -c '2' \
-        -c "call feedkeys(\"A\\<Cmd>call ai_assistant_complete#Trigger()\\<CR>\\<Cmd>sleep 1500m\\<CR>\\<Cmd>call writefile(['visible: ' . ai_assistant_complete#Visible(), 'props: ' . json_encode(prop_list(2))], '$2', 'a')\\<CR>\\<Cmd>call ai_assistant_complete#Next()\\<CR>\\<Cmd>call writefile(['after next: ' . json_encode(prop_list(2))], '$2', 'a')\\<CR>\\<Cmd>call ai_assistant_complete#Accept()\\<CR>\\<Cmd>call writefile(['lines: ' . json_encode(getline(1, '\$')), 'cursor: ' . json_encode(getcurpos()[1:2]), 'props after accept: ' . json_encode(prop_list(2))], '$2', 'a')\\<CR>\\<Esc>\", 'x')" \
+        -c "edit $work/util.go" -c "$open $work/main.go" -c '2' \
+        -c "call feedkeys(\"A\\<Cmd>call ai_assistant_complete#Trigger()\\<CR>\\<Cmd>sleep 1500m\\<CR>\\<Cmd>call writefile(['visible: ' . ai_assistant_complete#Visible(), 'props: ' . json_encode(prop_list(2))], '$2', 'a')\\<CR>\\<Cmd>call ai_assistant_complete#Next()\\<CR>\\<Cmd>call writefile(['after next: ' . json_encode(prop_list(2))], '$2', 'a')\\<CR>\\<Cmd>call ai_assistant_complete#Accept()\\<CR>\\<Cmd>call writefile(['lines: ' . json_encode(getline(1, '\$')), 'cursor: ' . json_encode(getcurpos()[1:2]), 'props after accept: ' . json_encode(prop_list(2)), 'messages: ' . trim(execute('messages'))], '$2', 'a')\\<CR>\\<Esc>\", 'x')" \
         -c 'qa!' >/dev/null 2>&1 || true
 }
 
@@ -68,6 +75,7 @@ expect "$work/one.txt" 'cursor: [2,14]' 'one candidate: cursor after the inserte
 expect "$work/one.txt" 'props after accept: []' 'one candidate: ghost removed after accept'
 
 run_vim two "$work/two.txt"
+run_vim three "$work/three.txt" vsplit
 expect "$work/two.txt" '"text":"[1/2] 12+30ms"' 'two candidates: info shows 1/2'
 expect "$work/two.txt" 'after next: [{"col":9,"type_bufnr":0,"end":1,"type":"ai_assistant_complete_hint","text":"a - b"' 'two candidates: Next shows the second'
 expect "$work/two.txt" '"text":"        // second line","start":1,"text_align":"below"' 'two candidates: second line rendered below with the tab expanded'
@@ -78,6 +86,11 @@ expect "$work/requests.log" '"n_cmpl":1' 'request: n_cmpl 1 sent'
 expect "$work/requests.log" '"n_cmpl":2' 'request: n_cmpl 2 sent'
 expect "$work/requests.log" '"input_extra":[{"filename":"' 'request: other buffer sent as input_extra'
 expect "$work/requests.log" 'func Helper() {}' 'request: other buffer content'
+grep -F '"n_cmpl":2' "$work/requests.log" > "$work/two.req"
+expect "$work/two.req" '"input_extra":[{"filename":"' 'request (extra_lines 1): other buffer still sent'
+expect "$work/two.req" '"text":"func Helper() {}"}' 'request (extra_lines 1): only the line around the cursor (Ex mode leaves it on the last line)'
+grep -F '"n_cmpl":3' "$work/requests.log" > "$work/three.req"
+expect "$work/three.req" '"text":"func Helper() {}"}' 'request (buffer shown in another window): the line under its live cursor'
 expect "$work/requests.log" '"prompt":"\treturn "' 'request: current line before cursor as prompt'
 expect "$work/requests.log" '"input_prefix":"func f() {\n"' 'request: lines above as input_prefix'
 expect "$work/requests.log" '"input_suffix":"\n}"' 'request: rest as input_suffix'
