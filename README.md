@@ -164,6 +164,8 @@ inoremap <M-]> <Cmd>call ai_assistant_complete#Next()<CR>
 inoremap <M-[> <Cmd>call ai_assistant_complete#Prev()<CR>
 " Ask again for a fresh set of candidates (re-roll), or trigger manually
 inoremap <M-\> <Cmd>call ai_assistant_complete#Trigger()<CR>
+" Ask for a whole block (see Block Completion below)
+inoremap <M-CR> <Cmd>call ai_assistant_complete#TriggerBlock()<CR>
 " Hide the suggestion
 inoremap <C-E> <Cmd>call ai_assistant_complete#Dismiss()<CR>
 ```
@@ -176,6 +178,32 @@ A profile is bound when the plugin connects to the daemon. After editing the
 config, reconnect with `:AssistantCompleteProfile` (or restart Vim); the
 daemon itself re-reads the config on every connection.
 
+### Block Completion
+
+Completions requested while typing are cut by the profile's time budget
+(`t_max_predict_ms`, default 1000), which keeps them quick but usually ends
+them in the middle of a block. `TriggerBlock()` asks once with a second
+profile that has room for a whole block:
+
+```toml
+[complete.profiles.block]
+endpoint = "http://127.0.0.1:8012/infill"
+model = "qwen2.5-coder-7b"
+n_predict = 512
+t_max_predict_ms = 15000
+```
+
+```vim
+let g:ai_assistant_complete_block_profile = 'block'
+```
+
+A block takes as long as the model needs to generate it, typically a few
+seconds. `...` at the end of the line shows that the request is running, and
+typing or moving the cursor cancels it. The suggestion is shown, cycled and
+accepted like any other. Completion while typing keeps using
+`g:ai_assistant_complete_profile`. Once the config defines more than one
+profile, set `default_profile` under `[complete]`.
+
 ### Completion Options
 
 ```vim
@@ -184,6 +212,9 @@ let g:ai_assistant_complete_enable = 1
 
 " Completion profile; empty uses the config's default_profile (default: '')
 let g:ai_assistant_complete_profile = 'local'
+
+" Profile for TriggerBlock(); empty turns block completion off (default: '')
+let g:ai_assistant_complete_block_profile = 'block'
 
 " Request automatically while typing (default: 1). With 0, use Trigger().
 let g:ai_assistant_complete_auto = 1

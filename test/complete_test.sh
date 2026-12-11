@@ -54,6 +54,10 @@ candidates = 4
 [complete.profiles.five]
 endpoint = "http://127.0.0.1:$port/infill"
 candidates = 5
+[complete.profiles.block]
+endpoint = "http://127.0.0.1:$port/infill"
+n_predict = 512
+t_max_predict_ms = 15000
 TOML
 export AI_ASSISTANT_CONFIG_PATH=$work/config.toml
 printf 'package util\n\nfunc Helper() {}\n' > "$work/util.go"
@@ -70,6 +74,18 @@ run_vim() {
         -c "let g:ai_assistant_bin='$aico' | let g:ai_assistant_complete_enable=1 | let g:ai_assistant_complete_socket='$work/s.sock' | let g:ai_assistant_complete_debounce_ms=10 | let g:ai_assistant_complete_profile='$1'" \
         -c "edit $work/util.go" -c "$open $work/main.go" -c "$setup" -c '2' \
         -c "call feedkeys(\"A\\<Cmd>call ai_assistant_complete#Trigger()\\<CR>\\<Cmd>sleep 1500m\\<CR>\\<Cmd>call writefile(['visible: ' . ai_assistant_complete#Visible(), 'props: ' . json_encode(prop_list(2))], '$2', 'a')\\<CR>\\<Cmd>call ai_assistant_complete#Next()\\<CR>\\<Cmd>call writefile(['after next: ' . json_encode(prop_list(2))], '$2', 'a')\\<CR>\\<Cmd>call ai_assistant_complete#Accept()\\<CR>\\<Cmd>call writefile(['lines: ' . json_encode(getline(1, '\$')), 'cursor: ' . json_encode(getcurpos()[1:2]), 'props after accept: ' . json_encode(prop_list(2)), 'messages: ' . trim(execute('messages'))], '$2', 'a')\\<CR>\\<Esc>\", 'x')" \
+        -c 'qa!' >/dev/null 2>&1 || true
+}
+
+# run_vim_block OUTFILE: with profile one while typing and profile block for
+# TriggerBlock, request a completion with Trigger and record the ghost text,
+# then request a block, record the waiting mark and the ghost text, accept,
+# record the buffer.
+run_vim_block() {
+    vim -Nu NONE -i NONE -es --cmd "set rtp^=$plugin_root hidden" -c 'runtime plugin/ai_assistant.vim' \
+        -c "let g:ai_assistant_bin='$aico' | let g:ai_assistant_complete_enable=1 | let g:ai_assistant_complete_socket='$work/s.sock' | let g:ai_assistant_complete_debounce_ms=10 | let g:ai_assistant_complete_profile='one' | let g:ai_assistant_complete_block_profile='block'" \
+        -c "edit $work/main.go" -c '2' \
+        -c "call feedkeys(\"A\\<Cmd>call ai_assistant_complete#Trigger()\\<CR>\\<Cmd>sleep 1500m\\<CR>\\<Cmd>call writefile(['typing: ' . json_encode(prop_list(2))], '$1', 'a')\\<CR>\\<Cmd>call ai_assistant_complete#TriggerBlock()\\<CR>\\<Cmd>call writefile(['waiting: ' . json_encode(prop_list(2))], '$1', 'a')\\<CR>\\<Cmd>sleep 1500m\\<CR>\\<Cmd>call writefile(['block: ' . json_encode(prop_list(2)), 'status: ' . ai_assistant_complete#Status()], '$1', 'a')\\<CR>\\<Cmd>call ai_assistant_complete#Accept()\\<CR>\\<Cmd>call writefile(['lines: ' . json_encode(getline(1, '\$')), 'props after accept: ' . json_encode(prop_list(2)), 'messages: ' . trim(execute('messages'))], '$1', 'a')\\<CR>\\<Esc>\", 'x')" \
         -c 'qa!' >/dev/null 2>&1 || true
 }
 
@@ -107,6 +123,29 @@ expect "$work/five.req" 'func Helper() {}' 'request (scratch buffer without a wi
 if grep -qF 'hidden doc' "$work/five.req"; then
     fail 'request: scratch buffer without a window must not be sent'
 fi
+
+run_vim_block "$work/block.txt"
+grep -aF 'typing: ' "$work/block.txt" > "$work/block.typing" || true
+expect "$work/block.typing" '"text":"a + b"' 'block: Trigger still shows the one-line suggestion'
+expect "$work/block.typing" '"text":"[1/1] 12+30ms"' 'block: Trigger uses the typing profile'
+grep -aF 'waiting: ' "$work/block.txt" > "$work/block.waiting" || true
+expect "$work/block.waiting" '"type":"ai_assistant_complete_wait"' 'block: waiting mark shown while the request runs'
+if grep -qF 'ai_assistant_complete_hint' "$work/block.waiting"; then
+    fail 'block: TriggerBlock must hide the previous suggestion'
+fi
+grep -aF 'block: ' "$work/block.txt" > "$work/block.shown" || true
+expect "$work/block.shown" '"text":"func g() {","start":1,"text_align":"below"' 'block: multi-line suggestion shown'
+if grep -qF 'ai_assistant_complete_wait' "$work/block.shown"; then
+    fail 'block: waiting mark must be removed when the suggestion arrives'
+fi
+expect "$work/block.txt" ' block: ready profile: block' 'block: status reports the block connection'
+expect "$work/block.txt" 'lines: ["func f() {","\treturn a + b","}","","func g() {","}"]' 'block: accepted into the buffer'
+expect "$work/block.txt" 'props after accept: []' 'block: ghost removed after accept'
+[ "$(grep -cF '"n_predict":512' "$work/requests.log")" = 1 ] || fail 'request: exactly one request with the block profile budget'
+grep -F '"n_predict":512' "$work/requests.log" > "$work/block.req"
+expect "$work/block.req" '"t_max_predict_ms":15000' 'request (block): time budget of the block profile'
+expect "$work/block.req" '"prompt":"\treturn "' 'request (block): same cursor context'
+
 expect "$work/requests.log" '"prompt":"\treturn "' 'request: current line before cursor as prompt'
 expect "$work/requests.log" '"input_prefix":"func f() {\n"' 'request: lines above as input_prefix'
 expect "$work/requests.log" '"input_suffix":"\n}"' 'request: rest as input_suffix'

@@ -51,6 +51,14 @@ export def SetProfile(name: string): void
     Disconnect()
 enddef
 
+# Option: g:ai_assistant_complete_block_profile
+# The profile TriggerBlock() uses. It is meant for a profile with a longer
+# time budget and a higher token limit than the one used while typing, so
+# that a whole block fits. Empty turns block completion off. Default: ''.
+def BlockProfile(): string
+    return get(g:, 'ai_assistant_complete_block_profile', '')
+enddef
+
 # Option: g:ai_assistant_complete_socket
 # Socket path to connect to. Empty asks `aico serve path`.
 def SocketOption(): string
@@ -95,23 +103,44 @@ enddef
 
 const prop_hint = 'ai_assistant_complete_hint'
 const prop_info = 'ai_assistant_complete_info'
+const prop_wait = 'ai_assistant_complete_wait'
 
-var channel: channel
-var state = 'disconnected'   # 'disconnected' | 'connecting' | 'ready'
-var profile_info: dict<any> = {}
+# NewConn returns the state of one daemon connection. A profile is bound per
+# connection, so each tier has its own:
+#
+#   state         'disconnected' | 'connecting' | 'ready'
+#   pending_id    id of the in-flight complete request, or -1
+#   want_request  a trigger arrived while connecting
+def NewConn(tier: string): dict<any>
+    return {
+        tier: tier,
+        channel: null_channel,
+        state: 'disconnected',
+        profile_info: {},
+        connect_attempts: 0,
+        connect_timer: 0,
+        reinit_after_shutdown: false,
+        pending_id: -1,
+        want_request: false,
+    }
+enddef
+
+# The 'auto' tier serves requests made while typing and by Trigger(); the
+# 'block' tier serves TriggerBlock(). The daemon runs one request per
+# profile, so the tiers do not cancel each other there.
+var conns = {auto: NewConn('auto'), block: NewConn('block')}
+
 var socket_path = ''
 var spawn_count = 0
-var connect_attempts = 0
-var connect_timer = 0
-var reinit_after_shutdown = false
 
 var debounce_timer = 0
-var pending_id = -1          # id of the in-flight complete request
-var want_request = false     # a trigger arrived while connecting
 var suppress_next_move = false
 
 # The visible suggestion, or empty.
 var current: dict<any> = {}
+
+# Where the "waiting for a block" mark is shown, or empty.
+var waiting: dict<any> = {}
 
 # The last successful completion: its timings, how many candidates the
 # daemon returned, and the distinct texts kept for cycling.
@@ -142,9 +171,17 @@ enddef
 
 export def Status(): string
     const sock = SocketPath()
-    var s = $'state: {state}'
-    if state == 'ready'
-        s ..= $' profile: {profile_info.name} model: {profile_info.model} endpoint: {profile_info.endpoint}'
+    const auto = conns.auto
+    var s = $'state: {auto.state}'
+    if auto.state == 'ready'
+        s ..= $' profile: {auto.profile_info.name} model: {auto.profile_info.model} endpoint: {auto.profile_info.endpoint}'
+    endif
+    if !BlockProfile()->empty()
+        const block = conns.block
+        s ..= $' block: {block.state}'
+        if block.state == 'ready'
+            s ..= $' profile: {block.profile_info.name} model: {block.profile_info.model}'
+        endif
     endif
     const last = g:ai_assistant_complete_last
     if !last->empty()
@@ -153,46 +190,60 @@ export def Status(): string
     return s .. $' socket: {sock}'
 enddef
 
-# Connect opens the socket, spawning the daemon when nothing listens, and
-# sends initialize. It is asynchronous; state becomes 'ready' on success.
-def Connect(): void
-    if state != 'disconnected'
+# Connect opens the socket for c, spawning the daemon when nothing listens,
+# and sends initialize. It is asynchronous; c.state becomes 'ready' on
+# success.
+def Connect(c: dict<any>): void
+    if c.state != 'disconnected'
         return
     endif
     const sock = SocketPath()
     if sock->empty()
+        Failed(c, '')
         return
     endif
-    state = 'connecting'
-    connect_attempts = 0
-    TryOpen(sock)
+    c.state = 'connecting'
+    c.connect_attempts = 0
+    TryOpen(c, sock)
 enddef
 
-def TryOpen(sock: string): void
-    connect_attempts += 1
+# Failed puts c back to 'disconnected' after a connection attempt that did
+# not get to 'ready', and reports msg unless it is empty.
+def Failed(c: dict<any>, msg: string): void
+    c.state = 'disconnected'
+    c.want_request = false
+    if c.tier == 'block'
+        ClearWaiting()
+    endif
+    if !msg->empty()
+        Report(msg)
+    endif
+enddef
+
+def TryOpen(c: dict<any>, sock: string): void
+    c.connect_attempts += 1
     var ch: channel
     silent! ch = ch_open($'unix:{sock}', {
         mode: 'lsp',
         callback: OnNotification,
-        close_cb: OnClose,
+        close_cb: (_) => OnClose(c),
     })
     if ch_status(ch) == 'open'
-        channel = ch
-        SendInitialize()
+        c.channel = ch
+        SendInitialize(c)
         return
     endif
     # Spawn on the first try and again every second while waiting: a spawn
     # that ran while an old daemon was still shutting down exits at once
     # on its lock, so one spawn is not always enough.
-    if connect_attempts % 10 == 1
+    if c.connect_attempts % 10 == 1
         Spawn(sock)
     endif
-    if connect_attempts >= 30
-        state = 'disconnected'
-        Report($'aico serve did not come up on {sock}')
+    if c.connect_attempts >= 30
+        Failed(c, $'aico serve did not come up on {sock}')
         return
     endif
-    connect_timer = timer_start(100, (_) => TryOpen(sock))
+    c.connect_timer = timer_start(100, (_) => TryOpen(c, sock))
 enddef
 
 # Spawn starts the daemon detached from this Vim: it must outlive us, and
@@ -210,41 +261,42 @@ def Spawn(sock: string): void
     job_start(cmd, {stoponexit: '', in_io: 'null', out_io: 'null', err_io: 'null'})
 enddef
 
-def SendInitialize(): void
+def SendInitialize(c: dict<any>): void
     const req = {
         method: 'initialize',
         params: {
             protocol_version: protocol_version,
             client: {name: 'vim-aico', version: client_version},
-            profile: Profile(),
+            profile: c.tier == 'block' ? BlockProfile() : Profile(),
         },
     }
-    ch_sendexpr(channel, req, {callback: OnInitialize})
+    ch_sendexpr(c.channel, req, {callback: (ch, msg) => OnInitialize(c, ch, msg)})
 enddef
 
-def OnInitialize(ch: channel, msg: dict<any>): void
+def OnInitialize(c: dict<any>, ch: channel, msg: dict<any>): void
     if has_key(msg, 'error')
         const err = msg.error
-        if err.code == 1001 && !reinit_after_shutdown
+        if err.code == 1001 && !c.reinit_after_shutdown
             # Old daemon: ask it to quit, then come back with a fresh one.
-            reinit_after_shutdown = true
+            c.reinit_after_shutdown = true
             ch_sendexpr(ch, {method: 'shutdown'}, {callback: (_, _) => {
-                state = 'disconnected'
-                Connect()
+                c.state = 'disconnected'
+                Connect(c)
             }})
             return
         endif
-        state = 'disconnected'
-        Report($'aico serve initialize failed: {err.message} ({err.code})')
+        Failed(c, $'aico serve initialize failed: {err.message} ({err.code})')
         return
     endif
-    reinit_after_shutdown = false
-    profile_info = msg.result.profile
-    state = 'ready'
-    if want_request
-        want_request = false
+    c.reinit_after_shutdown = false
+    c.profile_info = msg.result.profile
+    c.state = 'ready'
+    if c.want_request
+        c.want_request = false
         if CanComplete()
-            Request()
+            Request(c)
+        elseif c.tier == 'block'
+            ClearWaiting()
         endif
     endif
 enddef
@@ -253,22 +305,33 @@ def OnNotification(ch: channel, msg: any): void
     # The daemon sends no notifications in protocol version 1.
 enddef
 
-def OnClose(ch: channel): void
-    state = 'disconnected'
-    pending_id = -1
+def OnClose(c: dict<any>): void
+    c.state = 'disconnected'
+    c.pending_id = -1
+    if c.tier == 'block'
+        ClearWaiting()
+    endif
     Hide()
 enddef
 
+def DisconnectConn(c: dict<any>): void
+    if c.connect_timer != 0
+        timer_stop(c.connect_timer)
+        c.connect_timer = 0
+    endif
+    if c.state != 'disconnected'
+        silent! ch_close(c.channel)
+    endif
+    c.state = 'disconnected'
+    c.pending_id = -1
+    c.want_request = false
+enddef
+
+# Disconnect closes both connections; the next request reconnects.
 export def Disconnect(): void
-    if connect_timer != 0
-        timer_stop(connect_timer)
-        connect_timer = 0
-    endif
-    if state != 'disconnected'
-        silent! ch_close(channel)
-    endif
-    state = 'disconnected'
-    pending_id = -1
+    DisconnectConn(conns.auto)
+    DisconnectConn(conns.block)
+    ClearWaiting()
     Hide()
 enddef
 
@@ -309,7 +372,7 @@ export def OnCursorMovedI(): void
     endif
     debounce_timer = timer_start(DebounceMs(), (_) => {
         debounce_timer = 0
-        Request()
+        Request(conns.auto)
     })
 enddef
 
@@ -320,22 +383,51 @@ export def Trigger(): void
     if !CanComplete()
         return
     endif
-    Request()
+    Request(conns.auto)
 enddef
 
+# TriggerBlock requests a completion with the block profile, which may take
+# several seconds. A mark at the end of the line shows that it is running;
+# typing or moving the cursor cancels it.
+export def TriggerBlock(): void
+    Hide()
+    CancelPending()
+    if !CanComplete()
+        return
+    endif
+    if BlockProfile()->empty()
+        Report('Block completion is off: set g:ai_assistant_complete_block_profile')
+        return
+    endif
+    const c = conns.block
+    # The option may have changed since this connection bound its profile.
+    if c.state == 'ready' && c.profile_info.name != BlockProfile()
+        DisconnectConn(c)
+    endif
+    ShowWaiting()
+    Request(c)
+enddef
+
+# CancelPending cancels the request in flight on either tier, and a block
+# request still waiting for its connection.
 def CancelPending(): void
     if debounce_timer != 0
         timer_stop(debounce_timer)
         debounce_timer = 0
     endif
-    if pending_id >= 0 && state == 'ready'
-        ch_sendexpr(channel, {method: '$/cancelRequest', params: {id: pending_id}})
-    endif
-    pending_id = -1
+    for c in [conns.auto, conns.block]
+        if c.pending_id >= 0 && c.state == 'ready'
+            ch_sendexpr(c.channel, {method: '$/cancelRequest', params: {id: c.pending_id}})
+        endif
+        c.pending_id = -1
+    endfor
+    conns.block.want_request = false
+    ClearWaiting()
 enddef
 
-# Context collects the request params for the cursor position.
-def Context(): dict<any>
+# Context collects the request params for the cursor position, within the
+# limits of the profile described by profile_info.
+def Context(profile_info: dict<any>): dict<any>
     const lnum = line('.')
     const col = col('.')
     const line = getline('.')
@@ -351,7 +443,7 @@ def Context(): dict<any>
         prefix: before->join("\n"),
         suffix: after->join("\n"),
         indent: strlen(matchstr(line, '^\s*')),
-        extra: ExtraBuffers(),
+        extra: ExtraBuffers(profile_info),
     }
 enddef
 
@@ -381,7 +473,7 @@ enddef
 # IsContext: the extra_buffers most recently used ones, extra_lines lines each
 # around the buffer's cursor line, in buffer-number order so the order is stable between requests
 # (and so the server's prompt cache keeps matching while the other buffers are not edited).
-def ExtraBuffers(): list<dict<string>>
+def ExtraBuffers(profile_info: dict<any>): list<dict<string>>
     const max_buffers = get(profile_info, 'extra_buffers', 8)
     const max_lines = get(profile_info, 'extra_lines', 128)
     if max_buffers <= 0 || max_lines <= 0
@@ -409,24 +501,27 @@ def ExtraBuffers(): list<dict<string>>
     return extra
 enddef
 
-def Request(): void
-    if state != 'ready'
-        want_request = true
-        Connect()
+def Request(c: dict<any>): void
+    if c.state != 'ready'
+        c.want_request = true
+        Connect(c)
         return
     endif
-    const ctx = Context()
+    const ctx = Context(c.profile_info)
     const at = {bufnr: bufnr(), lnum: line('.'), col: col('.'), changedtick: b:changedtick}
-    const sent = ch_sendexpr(channel, {method: 'complete', params: ctx},
-        {callback: (ch, msg) => OnComplete(msg, at)})
-    pending_id = get(sent, 'id', -1)
+    const sent = ch_sendexpr(c.channel, {method: 'complete', params: ctx},
+        {callback: (ch, msg) => OnComplete(c, msg, at)})
+    c.pending_id = get(sent, 'id', -1)
 enddef
 
-def OnComplete(msg: dict<any>, at: dict<any>): void
-    if get(msg, 'id', -2) != pending_id
+def OnComplete(c: dict<any>, msg: dict<any>, at: dict<any>): void
+    if get(msg, 'id', -2) != c.pending_id
         return   # superseded or cancelled
     endif
-    pending_id = -1
+    c.pending_id = -1
+    if c.tier == 'block'
+        ClearWaiting()
+    endif
     if has_key(msg, 'error')
         if msg.error.code != -32800
             Report($'aico complete: {msg.error.message}')
@@ -439,9 +534,9 @@ def OnComplete(msg: dict<any>, at: dict<any>): void
     endif
     const res = msg.result
     var candidates: list<string> = []
-    for c in res.candidates
-        if !c.text->empty() && candidates->index(c.text) < 0
-            candidates->add(c.text)
+    for cand in res.candidates
+        if !cand.text->empty() && candidates->index(cand.text) < 0
+            candidates->add(cand.text)
         endif
     endfor
     g:ai_assistant_complete_last = {timings: res.timings, returned: len(res.candidates), candidates: candidates}
@@ -464,6 +559,28 @@ def EnsurePropTypes(): void
     if prop_type_get(prop_info)->empty()
         hi default link AicoCompleteInfo NonText
         prop_type_add(prop_info, {highlight: 'AicoCompleteInfo'})
+    endif
+    if prop_type_get(prop_wait)->empty()
+        prop_type_add(prop_wait, {highlight: 'AicoCompleteInfo'})
+    endif
+enddef
+
+# ShowWaiting marks the cursor line while a block request is running.
+def ShowWaiting(): void
+    EnsurePropTypes()
+    ClearWaiting()
+    waiting = {bufnr: bufnr(), lnum: line('.')}
+    prop_add(waiting.lnum, 0, {type: prop_wait, text: '...', text_align: 'right', bufnr: waiting.bufnr})
+enddef
+
+def ClearWaiting(): void
+    if waiting->empty()
+        return
+    endif
+    const b = waiting.bufnr
+    waiting = {}
+    if bufexists(b)
+        prop_remove({type: prop_wait, bufnr: b, all: true})
     endif
 enddef
 
