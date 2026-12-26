@@ -5,7 +5,8 @@ Vim plugin for AI Assistant (aico) integration.
 ## Requirements
 
 - Vim 9.1.1232 or higher
-- `aico` CLI tool installed and available in PATH, built from a version that supports `--tool propose_edit` (client-side tool proposals) and, for inline completion, `aico serve`
+- `aico` CLI tool installed and available in PATH, built from a version that supports `--tool propose_edit` (client-side tool proposals)
+- For [inline code completion](#inline-code-completion) only: an `aico` built with `aico serve`, which is not in a released version yet
 
 ## Installation
 
@@ -110,6 +111,11 @@ Applying a proposal replaces its `old_string` with `new_string` in the source bu
 Enable or disable which tools are requested with `g:ai_assistant_tools` (see Configuration below); it only takes effect on a new conversation, not when continuing an existing session.
 
 ## Inline Code Completion
+
+> **Note**: Inline completion needs `aico serve`, which is not part of an `aico`
+> release yet. To try it, build `aico` from the
+> [`feature/fim-serve`](https://github.com/micheam/ai-assistant-console/tree/feature/fim-serve)
+> branch. The other commands in this plugin work without it.
 
 vim-aico can show inline completions (ghost text) from a local model served
 by [llama.cpp](https://github.com/ggml-org/llama.cpp)'s `llama-server`. The
@@ -243,7 +249,7 @@ linked to `Comment`) and `AicoCompleteInfo` (linked to `NonText`).
 ## Configuration
 
 ```vim
-" Set the AI model to use (default: 'claude-opus-4-5')
+" Set the AI model to use (default: '' - use the model configured in aico)
 let g:ai_assistant_model = 'gpt-4o'
 
 " Set the path to aico binary (default: 'aico')

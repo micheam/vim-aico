@@ -2,7 +2,7 @@ vim9script
 #==============================================================================
 # Description: A Vim9 script for a MultiSelect popup menu widget that allows 
 #              users to select multiple items from a list.
-# Author: Michito Maeda <michto.maeda@gmail.com>
+# Author: Michito Maeda <michito.maeda@gmail.com>
 # License: MIT
 # Created: 2025-01-20
 # Last Updated: 2025-12-08T09:17:30+09:00

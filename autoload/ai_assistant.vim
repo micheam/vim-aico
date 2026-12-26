@@ -166,7 +166,7 @@ export def ShowPersonaSelector(): void
     if Debug()
         cmd->add('--debug')
     endif
-    cmd->add("--json")->add("personas")->add("list")
+    cmd->add("--json")->add("persona")->add("list")
     const output = system(cmd)
     if v:shell_error != 0
         echohl ErrorMsg
