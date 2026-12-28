@@ -150,4 +150,51 @@ expect "$work/requests.log" '"prompt":"\treturn "' 'request: current line before
 expect "$work/requests.log" '"input_prefix":"func f() {\n"' 'request: lines above as input_prefix'
 expect "$work/requests.log" '"input_suffix":"\n}"' 'request: rest as input_suffix'
 
+# An aico without the serve command would send `serve` to the model as a prompt,
+# so only --help may be run on it. The fake one is slow, to show that typing does
+# not wait for the check. Replacing it and enabling again brings completion back.
+cat > "$work/aico-noserve" <<SH
+#!/usr/bin/env bash
+echo "\$*" >> "$work/noserve.calls"
+sleep 1
+printf 'COMMANDS:\n   env      show environment information\n'
+SH
+chmod +x "$work/aico-noserve"
+cat > "$work/noserve.vim" <<VIM
+let g:ai_assistant_bin = '$work/aico-noserve'
+let g:ai_assistant_complete_enable = 1
+let g:ai_assistant_complete_profile = 'one'
+func Log(s)
+    call writefile([a:s], '$work/noserve.txt', 'a')
+endfunc
+func Request()
+    let t = reltime()
+    call ai_assistant_complete#Trigger()
+    call Log('blocked: ' . (reltimefloat(reltime(t)) > 0.5 ? 'yes' : 'no'))
+endfunc
+func Replace()
+    call Log('status: ' . ai_assistant_complete#Status())
+    AssistantCompleteProfile
+    call Log('messages: ' . execute('messages'))
+    let g:ai_assistant_bin = '$aico'
+    let g:ai_assistant_complete_socket = '$work/s.sock'
+    AssistantCompleteEnable
+endfunc
+edit $work/main.go
+2
+call feedkeys("A\<Cmd>call Request()\<CR>\<Cmd>sleep 1500m\<CR>\<Cmd>call Log('messages after check: ' . execute('messages'))\<CR>\<Cmd>call Request()\<CR>\<Cmd>sleep 300m\<CR>\<Cmd>call Replace()\<CR>\<Cmd>call ai_assistant_complete#Trigger()\<CR>\<Cmd>sleep 1500m\<CR>\<Cmd>call Log('visible: ' . ai_assistant_complete#Visible())\<CR>\<Esc>", 'x')
+qa!
+VIM
+vim -Nu NONE -i NONE -es --cmd "set rtp^=$plugin_root hidden" -c 'runtime plugin/ai_assistant.vim' \
+    -S "$work/noserve.vim" >/dev/null 2>&1 || true
+[ "$(cat "$work/noserve.calls")" = '--help' ] || { cat "$work/noserve.calls"; fail 'no serve: only one --help may be run'; }
+if grep -qF 'blocked: yes' "$work/noserve.txt"; then
+    fail 'no serve: a request must not block'
+fi
+expect "$work/noserve.txt" 'blocked: no' 'no serve: requests were made'
+sed '/^status: /,$d' "$work/noserve.txt" > "$work/noserve.typing"
+[ "$(grep -oF 'has no serve command' "$work/noserve.typing" | wc -l)" -eq 1 ] || { cat "$work/noserve.txt"; fail 'no serve: reported once while typing'; }
+expect "$work/noserve.txt" 'status: state: unavailable' 'no serve: status'
+expect "$work/noserve.txt" 'visible: v:true' 'no serve: completion works after replacing aico'
+
 echo "PASS: inline completion end-to-end"

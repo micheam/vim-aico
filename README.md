@@ -116,6 +116,8 @@ Enable or disable which tools are requested with `g:ai_assistant_tools` (see Con
 > release yet. To try it, build `aico` from the
 > [`feature/fim-serve`](https://github.com/micheam/ai-assistant-console/tree/feature/fim-serve)
 > branch. The other commands in this plugin work without it.
+> With an `aico` that lacks `serve`, the plugin says so once and requests nothing;
+> after replacing `aico`, run `:AssistantCompleteEnable` to check again.
 
 vim-aico can show inline completions (ghost text) from a local model served
 by [llama.cpp](https://github.com/ggml-org/llama.cpp)'s `llama-server`. The
