@@ -33,6 +33,10 @@ enddef
 
 export def SetEnabled(on: bool): void
     g:ai_assistant_complete_enable = on
+    if on && serve_support == 'no'
+        # aico may have been replaced since the last check.
+        serve_support = 'unknown'
+    endif
     if !on
         Dismiss()
     endif
@@ -130,6 +134,11 @@ enddef
 # profile, so the tiers do not cancel each other there.
 var conns = {auto: NewConn('auto'), block: NewConn('block')}
 
+# Whether Bin() has the serve subcommand: 'unknown', 'checking', 'yes' or 'no'.
+# An aico without it takes `serve` for a prompt and sends it to the model, so
+# nothing may run `aico serve` or `aico complete` before this is 'yes'.
+var serve_support = 'unknown'
+
 var socket_path = ''
 var spawn_count = 0
 
@@ -154,6 +163,54 @@ def Bin(): string
     return aico.ChatCommand()
 enddef
 
+def ListsServe(help: list<string>): bool
+    return help->match('^\s\+serve\>') >= 0
+enddef
+
+def ReportNoServe(): void
+    Report($'Inline completion is unavailable: {Bin()} has no serve command. Run :AssistantCompleteEnable after replacing it.')
+enddef
+
+# SupportsServe is the blocking check, for commands the user runs explicitly.
+# A check already running in the background keeps ownership of serve_support.
+def SupportsServe(): bool
+    if serve_support == 'yes' || serve_support == 'no'
+        return serve_support == 'yes'
+    endif
+    const found = ListsServe(systemlist([Bin(), '--help']))
+    if serve_support == 'unknown'
+        serve_support = found ? 'yes' : 'no'
+    endif
+    return found
+enddef
+
+# CheckServe runs the check in the background, so that typing is not blocked,
+# and then resumes the connections waiting for it.
+def CheckServe(): void
+    serve_support = 'checking'
+    var help: list<string> = []
+    job_start([Bin(), '--help'], {
+        in_io: 'null',
+        err_io: 'null',
+        out_cb: (_, line) => {
+            help->add(line)
+        },
+        close_cb: (_) => OnServeChecked(ListsServe(help)),
+    })
+enddef
+
+def OnServeChecked(found: bool): void
+    serve_support = found ? 'yes' : 'no'
+    if !found
+        ReportNoServe()
+    endif
+    for c in [conns.auto, conns.block]
+        if c.state == 'connecting'
+            Open(c)
+        endif
+    endfor
+enddef
+
 def SocketPath(): string
     if !SocketOption()->empty()
         return SocketOption()
@@ -170,6 +227,9 @@ def SocketPath(): string
 enddef
 
 export def Status(): string
+    if !SupportsServe()
+        return $'state: unavailable ({Bin()} has no serve command)'
+    endif
     const sock = SocketPath()
     const auto = conns.auto
     var s = $'state: {auto.state}'
@@ -192,17 +252,25 @@ enddef
 
 # Connect opens the socket for c, spawning the daemon when nothing listens,
 # and sends initialize. It is asynchronous; c.state becomes 'ready' on
-# success.
+# success. The first call checks that aico has the serve command.
 def Connect(c: dict<any>): void
     if c.state != 'disconnected'
         return
     endif
-    const sock = SocketPath()
+    c.state = 'connecting'
+    if serve_support == 'unknown'
+        CheckServe()
+    elseif serve_support != 'checking'
+        Open(c)
+    endif
+enddef
+
+def Open(c: dict<any>): void
+    const sock = serve_support == 'yes' ? SocketPath() : ''
     if sock->empty()
         Failed(c, '')
         return
     endif
-    c.state = 'connecting'
     c.connect_attempts = 0
     TryOpen(c, sock)
 enddef
@@ -717,6 +785,10 @@ enddef
 # -----------------------------------------------------------------------------
 
 export def ShowProfileSelector(): void
+    if !SupportsServe()
+        ReportNoServe()
+        return
+    endif
     var cmd = [Bin(), '--json']
     if aico.Debug()
         cmd->add('--debug')
